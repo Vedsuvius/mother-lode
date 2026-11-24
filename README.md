@@ -8,6 +8,11 @@ that runs the game from your own disc.
 This is an unofficial fan project. It is not affiliated with or endorsed by
 Capcom. Mega Man Legends is a trademark of Capcom Co., Ltd.
 
+<p>
+  <a href="docs/screenshots/town.webp"><img src="docs/screenshots/town.webp" width="49%" alt="Mega Man in a snowy town square, in widescreen with the town drawn out to the fog"></a>
+  <a href="docs/screenshots/combat.webp"><img src="docs/screenshots/combat.webp" width="49%" alt="Mega Man firing the Buster at an enemy in a ruin"></a>
+</p>
+
 ## Playing
 
 You need:
