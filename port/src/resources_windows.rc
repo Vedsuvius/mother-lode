@@ -1,0 +1,39 @@
+/*
+ * The Windows program's resources. Explorer and the taskbar show its first
+ * icon, and SDL gives the window the same one. The version information is
+ * what the program's Properties show under Details.
+ */
+#include <winver.h>
+
+#include "product.h"
+
+/* The language and character set the strings are in: US English, Unicode. */
+#define LANGUAGE_US_ENGLISH 0x0409
+#define CHARACTER_SET_UNICODE 0x04B0
+/* The two together, as the name of the block the strings go in. */
+#define STRINGS_BLOCK "040904B0"
+
+1 ICON "icon/icon.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION PRODUCT_VERSION_NUMBERS
+PRODUCTVERSION PRODUCT_VERSION_NUMBERS
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK STRINGS_BLOCK
+        BEGIN
+            VALUE "FileDescription", PRODUCT_TITLE
+            VALUE "ProductName", PRODUCT_TITLE
+            VALUE "FileVersion", PRODUCT_VERSION
+            VALUE "ProductVersion", PRODUCT_VERSION
+            VALUE "OriginalFilename", PRODUCT_NAME ".exe"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", LANGUAGE_US_ENGLISH, CHARACTER_SET_UNICODE
+    END
+END

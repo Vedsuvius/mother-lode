@@ -1,0 +1,97 @@
+#ifndef OBJECT_H
+#define OBJECT_H
+
+/*
+ * What the port reads and writes of the game's data, laid out as it is in
+ * the PS1's memory. A part the port has no use for is unkXX, by its offset.
+ */
+
+#include "common.h"
+#include "psyq/libgte.h"
+
+typedef struct {
+    s8 flags;
+    u8 unk1[0x2];
+    u8 kind;
+    u8 type;
+    u8 unk5[0x1];
+    u8 unk6[2];
+    union { u32 word; u8 bytes[4]; s16 halves[2]; } unk8;
+    union { void *GAME_POINTER pointer; u8 bytes[4]; s16 halves[2]; } unkC;
+} ObjectHeader;
+
+typedef struct {
+    s32 x;
+    s32 y;
+    s32 z;
+} WorldPosition;
+
+#define FIXED_WHOLE(value) (((s16 *)&(value))[1])
+
+typedef struct {
+    ObjectHeader header;
+    WorldPosition position;
+    WorldPosition unk1C;
+    SVECTOR rotation;
+    u8 unk30[0x18];
+    s16 unk48;
+    s16 unk4A;
+    s16 unk4C;
+    u8 unk4E[0x16];
+} Object;
+
+#define PLAYER_BONES 15
+
+typedef struct {
+    Object object;
+    u8 unk64[0x56];
+    u8 unkBA[6];
+    u8 unkC0[0x58];
+    s8 unk118[4];
+    u16 buttons[16];
+    u8 unk13C[0x67];
+    s8 unk1A3;
+    u8 unk1A4[0x10C];
+    MATRIX bone_matrices[PLAYER_BONES];
+    SVECTOR bone_positions[PLAYER_BONES];
+    u8 unk508[0x8];
+} Object00;
+
+typedef struct {
+    u8 index;
+    u8 parent;
+    u8 joint;
+    u8 unk3[0x1];
+} Bone;
+
+#define OBJECT_BONES 24
+
+typedef struct {
+    union { u32 word; u8 bytes[4]; } unk0;
+    u8 unk4[0xC];
+    s32 skeleton;
+    s32 bone_table;
+    u8 unk18[0x4];
+    s32 unk1C;
+    u8 unk20[0x10];
+    u16 scale[3];
+    u8 unk36[0x6];
+} Model;
+
+typedef struct {
+    Object object;
+    u8 unk64[0x40];
+    Model *GAME_POINTER model;
+    u8 unkA8[0x8];
+    s16 (*GAME_POINTER skeleton)[3];
+    u8 unkB4[0x17];
+    u8 bones;
+    u32 bone_groups;
+    u8 unkD0[0x10];
+    SVECTOR scale;
+    u8 unkE8[0x4];
+    Bone bone_table[OBJECT_BONES];
+    u8 unk14C[0x20];
+} Object20;
+
+#endif /* OBJECT_H */

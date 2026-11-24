@@ -1,0 +1,2 @@
+# Everything runs under WSL, so keep LF line endings on checkout.
+* text=auto eol=lf

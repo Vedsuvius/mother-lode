@@ -1,0 +1,1463 @@
+/*
+ * The OpenGL renderer: the GPU's drawing done by the host's GPU, into a
+ * texture that holds video memory at a whole number of times its size, the
+ * resolution scale. Pixels sent from and to RAM are at the PS1's
+ * resolution, each drawn as a square of the scale's size.
+ *
+ * Primitives are gathered into batches, each drawn with one call, or two
+ * for a model's faces (see OpenGl_DrawModelBatch). A texture can't be read
+ * while it is drawn into, so textured primitives read a copy of video
+ * memory instead, brought up to date whenever one is about to read a part
+ * drawn into since.
+ *
+ * Primitives and fills can also be drawn into a picture of a rectangle of
+ * video memory, apart from it, to show a frame between the game's
+ * (interpolation.h): the picture starts as the rectangle was kept, and
+ * everything drawn is moved by the rectangle's corner.
+ *
+ * What the game hasn't been seen to do stops the port, as not in yet:
+ * drawing that tests mask bits, MoveImage with mask bits, and transfers that
+ * wrap around video memory's edges.
+ */
+#include "renderer.h"
+
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "gl.h"
+#include "gpu.h"
+#include "port.h"
+
+/* How many vertices a batch holds: a frame's primitives usually take one or a few. */
+#define BATCH_CAPACITY 0x6000
+
+/*
+ * The PS1 draws a pixel if its top left corner is inside a primitive, and
+ * OpenGL if its centre is; so does this renderer, at any scale. The vertex
+ * shader moves vertices right and down by half a pixel of the framebuffer,
+ * so that OpenGL tests the same points, less EDGE_NUDGE, the finest step
+ * GPUs place vertices at: points exactly on an edge along a row or column
+ * then fall inside a primitive's top and left edges and outside its others,
+ * as on the PS1. The fragment shader takes the nudge back out of the colours
+ * and texels it is given. With multisample anti-aliasing, OpenGL tests
+ * points spread over each pixel, which stand for its whole square, and
+ * vertices are left where they are.
+ */
+#define PIXEL_CENTER 0.5f
+#define EDGE_NUDGE (1.0f / 256)
+
+/* The bits of a vertex's flags. */
+#define VERTEX_TEXTURED 0x1
+#define VERTEX_RAW_TEXTURE 0x2
+#define VERTEX_DITHERED 0x4
+#define VERTEX_SET_MASK 0x8
+#define VERTEX_EXPANDED 0x10 /* its triangle is drawn bigger than it is (see EXPANSION) */
+#define VERTEX_FILTERED 0x20 /* its triangle's texels are filtered bilinearly */
+#define VERTEX_RECTANGLE 0x40 /* it is a rectangle's, whose texels are kept to those it spans (see InTexelRange) */
+#define VERTEX_IN_PERSPECTIVE 0x80 /* its triangle is drawn in perspective, and cut off near the camera */
+
+/*
+ * How far, in the PS1's pixels, each edge of a solid triangle of a model in
+ * precise geometry is moved out. Where a corner of one part of a model sits on an
+ * edge of another, a little to one side, there is a crack between them, up
+ * to about half a pixel wide in the game's models. The PS1 rounds most of
+ * them closed and hides the rest between its pixels, but at higher scales
+ * they show. Moving the edges on both sides out closes them, and makes
+ * models a little bigger, by less than the PS1 moves corners rounding them.
+ * Semi-transparent triangles keep their size, as where they overlapped they
+ * would be blended twice.
+ */
+#define EXPANSION 0.3f
+/* How far a corner can move, in EXPANSIONs: a sharp corner's edges meet far out, which would lengthen a spike. */
+#define MITER_LIMIT 2.0f
+/*
+ * A triangle is moved out by no more than it is thick, from its longest
+ * edge to the corner across, so that a thin one, such as a face seen edge
+ * on, which the PS1 draws as a few scattered pixels, doesn't become a solid
+ * line. One thinner than this, in the PS1's pixels, such as half of a quad
+ * with two corners at the same point, is left as it is: its area is lost in
+ * float rounding, and with it where its texels would carry out to.
+ */
+#define LEAST_EXPANDED_THICKNESS (1.0f / 256)
+
+/*
+ * Which texels a batch draws. A semi-transparent textured primitive is only
+ * semi-transparent where its texels have the mask bit set, and OpenGL
+ * blends all of a draw or none of it, so such a primitive is drawn twice:
+ * its other texels without blending, then those with it.
+ */
+#define TEXELS_ALL 0
+#define TEXELS_OPAQUE 1
+#define TEXELS_SEMI_TRANSPARENT 2
+
+/* An image drawn over what is there all of the way, as it is (OpenGl_DrawImage). */
+#define FULL_OPACITY 1.0f
+
+/*
+ * The stencil value of a pixel last drawn by anything but a model's face
+ * (see OpenGl_DrawModelBatch); models take the values from 1 to
+ * STENCIL_MODELS in turn, as they are numbered.
+ */
+#define NO_MODEL 0
+#define STENCIL_MODELS 255
+#define STENCIL_MASK 0xFF
+
+/*
+ * SZ, the GTE's depth, has 16 bits. A face's depth buffer value is the
+ * base 2 logarithm of its distance over this many, from 0 to 1: the depth
+ * buffer's 24 bits then tell apart distances less than a millionth of
+ * themselves apart, near the camera or far from it.
+ */
+#define DEPTH_BITS 16
+
+/*
+ * How near the camera, in the GTE's depth, a triangle in perspective is
+ * drawn: what is nearer is cut off. The GTE projects nothing exactly nearer
+ * than half its distance to the screen (192 in this game), but a polygon
+ * from there to here is drawn where it is (precision.h). A guess: nearer
+ * than this, the camera is grazing what it draws, as it does the walls of
+ * the Abandoned Mine's corridors, which would cover the screen; in the
+ * areas toured, nothing else drawn comes this near.
+ */
+#define NEAREST_DRAWN 32.0f
+
+/* How much of video memory a texture page covers, at each depth, and a CLUT. */
+#define PAGE_WIDTH_4_BIT 64
+#define PAGE_WIDTH_8_BIT 128
+#define PAGE_WIDTH_15_BIT 256
+#define PAGE_HEIGHT 256
+#define CLUT_WIDTH_4_BIT 16
+#define CLUT_WIDTH_8_BIT 256
+
+/* A vertex as the shaders take it: its primitive's style goes with each. */
+typedef struct OpenGlVertex {
+    float x; /* in video memory, at the PS1's resolution */
+    float y;
+    /*
+     * Its distance from the camera, which OpenGL uses to put colours and
+     * texels across a primitive in perspective, or 1 for every vertex of a
+     * primitive drawn as the PS1 draws it, straight across the screen.
+     */
+    float w;
+    float u; /* the texel, in the texture page */
+    float v;
+    u16 texture_page[2]; /* x and y in video memory */
+    u16 clut[2];
+    u8 texture_window[4]; /* mask x and y, offset x and y, in pixels */
+    u8 color[3];
+    u8 texture_depth;
+    u8 flags;
+    /*
+     * An expanded or filtered triangle's texels, or a rectangle's: the least
+     * u and v of its corners, then the most, which for a rectangle can be
+     * past the texture page's 255, where it wraps round.
+     */
+    u16 texel_range[4];
+} OpenGlVertex;
+
+typedef struct VertexInput {
+    const char *name;
+    GLint size;
+    GLenum type;
+    s32 integer; /* given to the shader as integers, not converted to floats */
+    size_t offset;
+} VertexInput;
+
+static const VertexInput gVertexInputs[] = {
+    {"position", 2, GL_FLOAT, FALSE, offsetof(OpenGlVertex, x)},
+    {"w", 1, GL_FLOAT, FALSE, offsetof(OpenGlVertex, w)},
+    {"texel", 2, GL_FLOAT, FALSE, offsetof(OpenGlVertex, u)},
+    {"texture_page", 2, GL_UNSIGNED_SHORT, TRUE, offsetof(OpenGlVertex, texture_page)},
+    {"clut", 2, GL_UNSIGNED_SHORT, TRUE, offsetof(OpenGlVertex, clut)},
+    {"texture_window", 4, GL_UNSIGNED_BYTE, TRUE, offsetof(OpenGlVertex, texture_window)},
+    {"color", 3, GL_UNSIGNED_BYTE, FALSE, offsetof(OpenGlVertex, color)},
+    {"texture_depth", 1, GL_UNSIGNED_BYTE, TRUE, offsetof(OpenGlVertex, texture_depth)},
+    {"flags", 1, GL_UNSIGNED_BYTE, TRUE, offsetof(OpenGlVertex, flags)},
+    {"texel_range", 4, GL_UNSIGNED_SHORT, TRUE, offsetof(OpenGlVertex, texel_range)},
+};
+
+/* A semi-transparency mode: the front pixel and the back one, each times a factor, added or subtracted. */
+typedef struct BlendMode {
+    GLenum equation;
+    GLenum front_factor;
+    GLenum back_factor;
+    float constant; /* GL_CONSTANT_COLOR's value */
+} BlendMode;
+
+static const BlendMode gBlendModes[] = {
+    [SEMI_HALF] = {GL_FUNC_ADD, GL_CONSTANT_COLOR, GL_CONSTANT_COLOR, 0.5f},
+    [SEMI_ADD] = {GL_FUNC_ADD, GL_ONE, GL_ONE, 0.0f},
+    [SEMI_SUBTRACT] = {GL_FUNC_REVERSE_SUBTRACT, GL_ONE, GL_ONE, 0.0f},
+    [SEMI_QUARTER] = {GL_FUNC_ADD, GL_CONSTANT_COLOR, GL_ONE, 0.25f},
+};
+
+/* A rectangle of video memory, its right and bottom exclusive. */
+typedef struct VramRect {
+    s32 left;
+    s32 top;
+    s32 right;
+    s32 bottom;
+} VramRect;
+
+/*
+ * What a batch's primitives share: how they are blended, which texels they
+ * draw, their drawing area, and the model they are faces of.
+ */
+typedef struct BatchState {
+    s32 blended;
+    u32 semi_mode; /* 0 if not blended */
+    s32 texels_drawn;
+    VramRect area; /* in pixels of the scaled video memory */
+    u32 model;     /* as Gte_StartModel numbers them, or NO_MODEL */
+} BatchState;
+
+/* A step across and down the screen, in the PS1's pixels. */
+typedef struct ScreenVector {
+    float x;
+    float y;
+} ScreenVector;
+
+/* No part of video memory: whatever is added to it with MIN and MAX is what it becomes. */
+static const VramRect gNothing = {VRAM_WIDTH, VRAM_HEIGHT, 0, 0};
+
+static const char gVertexShader[] =
+    "#version 330 core\n"
+    GLSL_DEFINE(VRAM_WIDTH)
+    GLSL_DEFINE(VRAM_HEIGHT)
+    GLSL_DEFINE(PIXEL_CENTER)
+    GLSL_DEFINE(EDGE_NUDGE)
+    GLSL_DEFINE(NEAREST_DRAWN)
+    GLSL_DEFINE(VERTEX_IN_PERSPECTIVE)
+    "uniform int vram_scale;\n"
+    "uniform bool multisampled;\n"
+    /* The rectangle of video memory drawn into, at the PS1's resolution: all of it, or a picture's. */
+    "uniform ivec2 target_origin;\n"
+    "uniform ivec2 target_size;\n"
+    "in vec2 position;\n"
+    "in float w;\n"
+    "in vec2 texel;\n"
+    "in uvec2 texture_page;\n"
+    "in uvec2 clut;\n"
+    "in uvec4 texture_window;\n"
+    "in vec3 color;\n"
+    "in uint texture_depth;\n"
+    "in uint flags;\n"
+    "in uvec4 texel_range;\n"
+    "out Primitive {\n"
+    "    vec2 texel;\n"
+    "    vec3 color;\n"
+    "    flat uvec2 texture_page;\n"
+    "    flat uvec2 clut;\n"
+    "    flat uvec4 texture_window;\n"
+    "    flat uint texture_depth;\n"
+    "    flat uint flags;\n"
+    "    flat uvec4 texel_range;\n"
+    "} primitive;\n"
+    "void main() {\n"
+    "    vec2 framebuffer_size = vec2(target_size) * float(vram_scale);\n"
+    "    float nudge = multisampled ? 0.0 : PIXEL_CENTER - EDGE_NUDGE;\n"
+    "    vec2 in_framebuffer = (position - vec2(target_origin)) * float(vram_scale) + nudge;\n"
+    /*
+     * To OpenGL's -1 to 1 across the framebuffer, whose first row is the
+     * target's, times w, which OpenGL undoes. OpenGL draws only where z is
+     * no less than -w: a triangle in perspective is cut off where it passes
+     * NEAREST_DRAWN from the camera, and a corner behind it, at a negative w,
+     * is where the triangle's edges lead.
+     */
+    "    float nearest = (int(flags) & VERTEX_IN_PERSPECTIVE) != 0 ? NEAREST_DRAWN : 0.0;\n"
+    "    gl_Position = vec4((in_framebuffer / framebuffer_size * 2.0 - 1.0) * w, -nearest, w);\n"
+    "    primitive.texel = texel;\n"
+    "    primitive.color = color;\n"
+    "    primitive.texture_page = texture_page;\n"
+    "    primitive.clut = clut;\n"
+    "    primitive.texture_window = texture_window;\n"
+    "    primitive.texture_depth = texture_depth;\n"
+    "    primitive.flags = flags;\n"
+    "    primitive.texel_range = texel_range;\n"
+    "}\n";
+
+static const char gFragmentShader[] =
+    GLSL_VRAM_PREAMBLE
+    GLSL_DEFINE(DEPTH_4_BIT)
+    GLSL_DEFINE(DEPTH_8_BIT)
+    GLSL_DEFINE(EDGE_NUDGE)
+    GLSL_DEFINE(VERTEX_TEXTURED)
+    GLSL_DEFINE(VERTEX_RAW_TEXTURE)
+    GLSL_DEFINE(VERTEX_DITHERED)
+    GLSL_DEFINE(VERTEX_SET_MASK)
+    GLSL_DEFINE(VERTEX_EXPANDED)
+    GLSL_DEFINE(VERTEX_FILTERED)
+    GLSL_DEFINE(VERTEX_RECTANGLE)
+    GLSL_DEFINE(TEXELS_OPAQUE)
+    GLSL_DEFINE(TEXELS_SEMI_TRANSPARENT)
+    GLSL_DEFINE(DEPTH_BITS)
+    /* How far OpenGL's interpolation can be from exact: added before rounding down, so whole numbers stay whole. */
+    "#define INTERPOLATION_ERROR (1.0 / 1024.0)\n"
+    "uniform sampler2D vram;\n"
+    "uniform int dither[16];\n"
+    "uniform int texels_drawn;\n"
+    /* True colour: colours keep their 8 bits a channel, with nothing dithered, rather than the GPU's 5. */
+    "uniform bool true_color;\n"
+    "uniform bool multisampled;\n"
+    "uniform ivec2 target_origin;\n"
+    /* A model's faces taking the pixels they cover for it (see OpenGl_DrawModelBatch). */
+    "uniform bool taking_pixels;\n"
+    "in Primitive {\n"
+    "    vec2 texel;\n"
+    "    vec3 color;\n"
+    "    flat uvec2 texture_page;\n"
+    "    flat uvec2 clut;\n"
+    "    flat uvec4 texture_window;\n"
+    "    flat uint texture_depth;\n"
+    "    flat uint flags;\n"
+    "    flat uvec4 texel_range;\n"
+    "} primitive;\n"
+    "out vec4 pixel;\n"
+    /* An attribute's value at the PS1's sample point: unless multisampled, EDGE_NUDGE up and left of OpenGL's. */
+    "vec2 AtSamplePoint(vec2 value) {\n"
+    "    return multisampled ? value : value - EDGE_NUDGE * (dFdx(value) + dFdy(value));\n"
+    "}\n"
+    "vec3 AtSamplePoint(vec3 value) {\n"
+    "    return multisampled ? value : value - EDGE_NUDGE * (dFdx(value) + dFdy(value));\n"
+    "}\n"
+    /*
+     * A texel position kept to the texels a primitive's corners span. The
+     * strip an expanded triangle is expanded by repeats those along its
+     * edges, not their neighbours in the texture page. A rectangle squeezed
+     * for widescreen has edges that fall between the framebuffer's pixels,
+     * so a sample just short of its far edge would be rounded up past it by
+     * INTERPOLATION_ERROR, or, multisampled without supersampling, be read
+     * at a pixel's middle beyond it: a seam between sprites drawn side by
+     * side, as the minimap's squares are. The last row and column are left
+     * out: a triangle in precise geometry shows those only where an edge
+     * passes exactly through a pixel's sample point, and a rectangle never.
+     */
+    "vec2 InTexelRange(vec2 position) {\n"
+    "    vec2 first = vec2(primitive.texel_range.xy);\n"
+    "    vec2 last = max(vec2(primitive.texel_range.zw) - INTERPOLATION_ERROR, first);\n"
+    "    return clamp(position, first, last);\n"
+    "}\n"
+    /*
+     * A texel of the primitive's texture page, through its CLUT unless it
+     * is 15-bit. The texture window repeats part of the page: the bits of
+     * the texel's position in its mask come from its offset instead. A
+     * 15-bit texel is a pixel of video memory itself, which may have been
+     * drawn at the resolution scale, as when the game draws its own picture
+     * as a texture: it is read from the pixel of its square that the
+     * position is in.
+     */
+    "uint Texel(vec2 position) {\n"
+    "    uvec2 window_mask = primitive.texture_window.xy;\n"
+    "    uvec2 window_offset = primitive.texture_window.zw;\n"
+    "    uvec2 uv = (uvec2(position) & 0xFFu & ~window_mask) | (window_offset & window_mask);\n"
+    "    ivec2 in_square = ivec2(fract(position) * float(vram_scale));\n"
+    "    ivec2 page = ivec2(primitive.texture_page);\n"
+    "    ivec2 clut = ivec2(primitive.clut);\n"
+    "    int y = page.y + int(uv.y);\n"
+    "    uint index;\n"
+    "    switch (int(primitive.texture_depth)) {\n"
+    "    case DEPTH_4_BIT:\n"
+    "        index = (VramPixel(vram, page.x + int(uv.x / 4u), y) >> (uv.x % 4u * 4u)) & 0xFu;\n"
+    "        break;\n"
+    "    case DEPTH_8_BIT:\n"
+    "        index = (VramPixel(vram, page.x + int(uv.x / 2u), y) >> (uv.x % 2u * 8u)) & 0xFFu;\n"
+    "        break;\n"
+    "    default:\n"
+    "        return VramSquarePixel(vram, page.x + int(uv.x), y, in_square);\n"
+    "    }\n"
+    "    return VramPixel(vram, clut.x + int(index), clut.y);\n"
+    "}\n"
+    /* A texel looked up: its colour's 5-bit channels, its mask bit, and whether it is transparent, as 0 is. */
+    "struct Sample {\n"
+    "    vec3 channels;\n"
+    "    uint mask_bit;\n"
+    "    bool transparent;\n"
+    "};\n"
+    "Sample Nearest(vec2 position) {\n"
+    "    uint texel = Texel(position);\n"
+    "    return Sample(vec3(uvec3(texel, texel >> 5, texel >> 10) & 31u), texel >> 15, texel == 0u);\n"
+    "}\n"
+    /*
+     * Bilinear filtering: the four texels around a position, each weighted
+     * by how near its middle is, kept to the texels the triangle's corners
+     * span (see InTexelRange), so that its neighbours in the texture page
+     * don't bleed in. Transparent texels count for nothing: the others'
+     * colours are averaged, and the position is transparent where they weigh
+     * less than half. The mask bit is the heaviest opaque texel's.
+     */
+    "Sample Bilinear(vec2 position) {\n"
+    "    vec2 corner = position - 0.5;\n"
+    "    ivec2 first_texel = ivec2(floor(corner));\n"
+    "    vec2 toward_next = fract(corner);\n"
+    "    ivec2 least = ivec2(primitive.texel_range.xy);\n"
+    "    ivec2 most = max(ivec2(primitive.texel_range.zw) - 1, least);\n"
+    "    vec3 sum = vec3(0.0);\n"
+    "    float opaque_weight = 0.0;\n"
+    "    float heaviest = 0.0;\n"
+    "    uint mask_bit = 0u;\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        ivec2 offset = ivec2(i & 1, i >> 1);\n"
+    "        vec2 weights = mix(1.0 - toward_next, toward_next, vec2(offset));\n"
+    "        float weight = weights.x * weights.y;\n"
+    "        Sample texel = Nearest(vec2(clamp(first_texel + offset, least, most)) + 0.5);\n"
+    "        if (!texel.transparent) {\n"
+    "            sum += texel.channels * weight;\n"
+    "            opaque_weight += weight;\n"
+    "            if (weight > heaviest) {\n"
+    "                heaviest = weight;\n"
+    "                mask_bit = texel.mask_bit;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    vec3 channels = opaque_weight > 0.0 ? sum / opaque_weight : vec3(0.0);\n"
+    "    return Sample(channels, mask_bit, opaque_weight < 0.5);\n"
+    "}\n"
+    /* An 8-bit-per-channel colour down to the GPU's 5 bits, after adding the dither offset. */
+    "uvec3 To5Bits(ivec3 color, int dither_offset) {\n"
+    "    return uvec3(clamp(color + dither_offset, 0, 255) >> 3);\n"
+    "}\n"
+    "void main() {\n"
+    /* Taking pixels for a model gives them the farthest depth alone. */
+    "    if (taking_pixels) {\n"
+    "        gl_FragDepth = 1.0;\n"
+    "        return;\n"
+    "    }\n"
+    "    int flags = int(primitive.flags);\n"
+    /* The pixel of video memory, at the PS1's resolution, that this is part of. */
+    "    ivec2 position = ivec2(gl_FragCoord.xy) / vram_scale + target_origin;\n"
+    "    vec3 exact_color = AtSamplePoint(primitive.color);\n"
+    "    ivec3 color = ivec3(exact_color + INTERPOLATION_ERROR);\n"
+    "    vec2 texel_position = AtSamplePoint(primitive.texel) + INTERPOLATION_ERROR;\n"
+    "    if ((flags & (VERTEX_EXPANDED | VERTEX_RECTANGLE)) != 0) {\n"
+    "        texel_position = InTexelRange(texel_position);\n"
+    "    }\n"
+    "    int dither_offset = (flags & VERTEX_DITHERED) != 0 ? dither[position.y % 4 * 4 + position.x % 4] : 0;\n"
+    "    uint mask_bit = (flags & VERTEX_SET_MASK) != 0 ? 1u : 0u;\n"
+    "    vec3 drawn;\n"
+    "    if ((flags & VERTEX_TEXTURED) != 0) {\n"
+    "        Sample texel = (flags & VERTEX_FILTERED) != 0 ? Bilinear(texel_position) : Nearest(texel_position);\n"
+    "        if (texel.transparent || (texels_drawn == TEXELS_OPAQUE && texel.mask_bit == 1u)\n"
+    "            || (texels_drawn == TEXELS_SEMI_TRANSPARENT && texel.mask_bit == 0u)) {\n"
+    "            discard;\n"
+    "        }\n"
+    "        mask_bit |= texel.mask_bit;\n"
+    /*
+     * Modulated, the texel is times the colour over 128: in the GPU's way,
+     * its 5 bits times the colour's 8, over 16, as an 8-bit value.
+     */
+    "        if ((flags & VERTEX_RAW_TEXTURE) != 0) {\n"
+    "            drawn = texel.channels / 31.0;\n"
+    "        } else if (true_color) {\n"
+    "            drawn = texel.channels / 31.0 * exact_color / 128.0;\n"
+    "        } else {\n"
+    "            drawn = vec3(To5Bits(ivec3(round(texel.channels)) * color >> 4, dither_offset)) / 31.0;\n"
+    "        }\n"
+    "    } else if (true_color) {\n"
+    "        drawn = exact_color / 255.0;\n"
+    "    } else {\n"
+    "        drawn = vec3(To5Bits(color, dither_offset)) / 31.0;\n"
+    "    }\n"
+    /* The framebuffer keeps each channel to 0 to 1. */
+    "    pixel = vec4(drawn, float(mask_bit));\n"
+    /* In perspective, gl_FragCoord.w is 1 over the distance from the camera. */
+    "    gl_FragDepth = clamp(-log2(gl_FragCoord.w) / float(DEPTH_BITS), 0.0, 1.0);\n"
+    "}\n";
+
+/*
+ * Draws a rectangle of an image, a framebuffer's texture at its own scale,
+ * into video memory at its scale: how pixels sent from RAM, or moved
+ * within video memory, reach it, as nothing can be blitted into a
+ * multisampled framebuffer. The viewport is the rectangle, and one triangle
+ * covers it. Each pixel drawn is read from where its middle falls in the
+ * image.
+ */
+static const char gImageVertexShader[] =
+    "#version 330 core\n"
+    "void main() {\n"
+    "    vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0;\n"
+    "    gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n";
+
+static const char gImageFragmentShader[] =
+    "#version 330 core\n"
+    "uniform sampler2D image;\n"
+    "uniform int image_scale;\n"
+    "uniform int vram_scale;\n"
+    /* The rectangle's corner in the image and in the framebuffer, each in its own pixels. */
+    "uniform ivec2 image_origin;\n"
+    "uniform ivec2 drawn_origin;\n"
+    "out vec4 pixel;\n"
+    "void main() {\n"
+    "    ivec2 in_rectangle = ivec2(gl_FragCoord.xy) - drawn_origin;\n"
+    "    pixel = texelFetch(image, image_origin + (in_rectangle * 2 + 1) * image_scale / (vram_scale * 2), 0);\n"
+    "}\n";
+
+static u32 gScale = 1;
+/* The most the scale can be, for the widest texture the GPU has. */
+static u32 gMaxScale;
+/* How many samples video memory keeps of each pixel: more than 1 for multisample anti-aliasing. */
+static u32 gSamples = 1;
+static u32 gMaxSamples;
+static s32 gSupersampling;
+static s32 gTrueColor;
+static s32 gPreciseGeometry;
+static s32 gBilinearFiltering;
+static GlFramebuffer gVram; /* video memory, drawn into */
+/* The copy of video memory textured primitives read, transfers to RAM come from, and the window shows. */
+static GlFramebuffer gCopy;
+static GlFramebuffer gTransfer; /* pixels sent from and to RAM, at the PS1's resolution */
+static GLuint gProgram;
+static GLint gScaleLocation;
+static GLint gTexelsDrawnLocation;
+static GLint gTrueColorLocation;
+static GLint gMultisampledLocation;
+static GLint gTargetOriginLocation;
+static GLint gTargetSizeLocation;
+static GLint gTakingPixelsLocation;
+static GLuint gImageProgram;
+static GLint gImageScaleLocation;
+static GLint gImageVramScaleLocation;
+static GLint gImageOriginLocation;
+static GLint gImageDrawnOriginLocation;
+static GLuint gVertexArray;
+static GLuint gVertexBuffer;
+
+static OpenGlVertex gBatch[BATCH_CAPACITY];
+static u32 gBatchLength;
+static BatchState gBatchState;
+
+/* What has been drawn into since the copy was last brought up to date. */
+static VramRect gStale;
+
+/* Where primitives, fills and images are drawn: video memory, or a picture of a rectangle of it. */
+typedef struct Target {
+    const GlFramebuffer *framebuffer;
+    s32 left; /* the rectangle of video memory it holds, at the PS1's resolution */
+    s32 top;
+    s32 width;
+    s32 height;
+} Target;
+
+static Target gTarget;
+
+/* A rectangle of video memory kept as it was, at the scale then. */
+typedef struct KeptRectangle {
+    GlFramebuffer framebuffer;
+    s32 x;
+    s32 y;
+    s32 width;
+    s32 height;
+    u32 scale;
+} KeptRectangle;
+
+/* Where each picture starts from (keep_picture_start). */
+static KeptRectangle gPictureStarts[RENDERER_PICTURE_SLOTS];
+/* The display as it was when the window last took it (keep_display). */
+static KeptRectangle gDisplayed;
+/*
+ * The picture drawn into, with video memory's samples, and, with more than
+ * one, the picture finish_picture returns, its samples averaged; with what
+ * they were made for.
+ */
+static GlFramebuffer gPicture;
+static GlFramebuffer gPictureShown;
+static s32 gPictureWidth;
+static s32 gPictureHeight;
+static u32 gPictureScale;
+static u32 gPictureSamples;
+
+static s32 OpenGl_DrawingVram(void) {
+    return gTarget.framebuffer == &gVram;
+}
+
+/* Draws into a target from now on: what is batched for the last must be drawn first. */
+static void OpenGl_SetTarget(const GlFramebuffer *framebuffer, s32 left, s32 top, s32 width, s32 height) {
+    Target target = {framebuffer, left, top, width, height};
+
+    gTarget = target;
+    gGl.UseProgram(gProgram);
+    gGl.Uniform2i(gTargetOriginLocation, left, top);
+    gGl.Uniform2i(gTargetSizeLocation, width, height);
+}
+
+/* OpenGL's scissor test keeps drawing inside a rectangle of the scaled video memory, in the target. */
+static void OpenGl_Scissor(VramRect rect) {
+    s32 left = rect.left - gTarget.left * (s32)gScale;
+    s32 top = rect.top - gTarget.top * (s32)gScale;
+
+    gGl.Enable(GL_SCISSOR_TEST);
+    gGl.Scissor(left, top, MAX(rect.right - rect.left, 0), MAX(rect.bottom - rect.top, 0));
+}
+
+/* Copies a rectangle of video memory from one framebuffer to another, each at its own scale. */
+static void OpenGl_Blit(const GlFramebuffer *from, u32 from_scale, s32 from_x, s32 from_y, const GlFramebuffer *to,
+                        u32 to_scale, s32 x, s32 y, s32 width, s32 height) {
+    gGl.BindFramebuffer(GL_READ_FRAMEBUFFER, from->framebuffer);
+    gGl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, to->framebuffer);
+    gGl.Disable(GL_SCISSOR_TEST);
+    gGl.BlitFramebuffer(from_x * from_scale, from_y * from_scale, (from_x + width) * from_scale,
+                        (from_y + height) * from_scale, x * to_scale, y * to_scale, (x + width) * to_scale,
+                        (y + height) * to_scale, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+}
+
+/*
+ * Draws a rectangle of a framebuffer's texture, at its own scale, into
+ * video memory at (x, y), in the target (see gImageFragmentShader), blended
+ * `opacity` of the way over what is there: FULL_OPACITY to draw it as it is.
+ */
+static void OpenGl_DrawImage(const GlFramebuffer *from, u32 from_scale, s32 from_x, s32 from_y, s32 x, s32 y,
+                             s32 width, s32 height, float opacity) {
+    s32 drawn_x = (x - gTarget.left) * gScale;
+    s32 drawn_y = (y - gTarget.top) * gScale;
+
+    gGl.BindFramebuffer(GL_FRAMEBUFFER, gTarget.framebuffer->framebuffer);
+    gGl.Viewport(drawn_x, drawn_y, width * gScale, height * gScale);
+    gGl.Disable(GL_SCISSOR_TEST);
+    if (opacity < FULL_OPACITY) {
+        gGl.Enable(GL_BLEND);
+        gGl.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        gGl.BlendFuncSeparate(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA, GL_ONE, GL_ZERO);
+        gGl.BlendColor(0.0f, 0.0f, 0.0f, opacity);
+    } else {
+        gGl.Disable(GL_BLEND);
+    }
+    gGl.UseProgram(gImageProgram);
+    gGl.BindVertexArray(gVertexArray);
+    gGl.BindTexture(GL_TEXTURE_2D, from->texture);
+    gGl.Uniform1i(gImageScaleLocation, from_scale);
+    gGl.Uniform1i(gImageVramScaleLocation, gScale);
+    gGl.Uniform2i(gImageOriginLocation, from_x * from_scale, from_y * from_scale);
+    gGl.Uniform2i(gImageDrawnOriginLocation, drawn_x, drawn_y);
+    gGl.DrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+static void OpenGl_SetBlending(const BatchState *state) {
+    const BlendMode *mode = &gBlendModes[state->semi_mode];
+
+    if (!state->blended) {
+        gGl.Disable(GL_BLEND);
+        return;
+    }
+    gGl.Enable(GL_BLEND);
+    /* Alpha, the mask bit, is the front pixel's, as the PS1 keeps it when blending. */
+    gGl.BlendEquationSeparate(mode->equation, GL_FUNC_ADD);
+    gGl.BlendFuncSeparate(mode->front_factor, mode->back_factor, GL_ONE, GL_ZERO);
+    gGl.BlendColor(mode->constant, mode->constant, mode->constant, 0.0f);
+}
+
+/*
+ * Draws a batch of a model's faces, which hide each other by depth, nearest
+ * in front, as a depth buffer has them, but are drawn over everything else
+ * in the game's order, as on the PS1. The game sorts a model's faces, as
+ * all it draws, by the average depth of their corners: where two parts
+ * meet, as at Mega Man's neck and elbows, faces of nearly the same depth
+ * swap places as the model moves, and flicker.
+ *
+ * Each pixel's stencil value is the model that last drew it, or NO_MODEL.
+ * First the faces take the pixels they cover that aren't the model's, at
+ * the farthest depth, drawing nothing and reading no texels: a pixel taken
+ * where a face's texel is see-through is left as it was, and the model's
+ * faces after draw over it as they would have. Then the faces are drawn
+ * where they are nearer than what the model drew there before. A
+ * semi-transparent face leaves the depth as it was, as what is behind it
+ * shows through.
+ */
+static void OpenGl_DrawModelBatch(void) {
+    GLint value = (gBatchState.model - 1) % STENCIL_MODELS + 1;
+
+    gGl.Enable(GL_DEPTH_TEST);
+    gGl.DepthFunc(GL_ALWAYS);
+    gGl.ColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    gGl.Uniform1i(gTakingPixelsLocation, TRUE);
+    gGl.StencilFunc(GL_NOTEQUAL, value, STENCIL_MASK);
+    gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
+    gGl.DepthFunc(GL_LEQUAL);
+    gGl.DepthMask(gBatchState.blended ? GL_FALSE : GL_TRUE);
+    gGl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gGl.Uniform1i(gTakingPixelsLocation, FALSE);
+    gGl.StencilFunc(GL_EQUAL, value, STENCIL_MASK);
+    gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
+    gGl.DepthMask(GL_TRUE);
+    gGl.Disable(GL_DEPTH_TEST);
+    gGl.StencilFunc(GL_ALWAYS, NO_MODEL, STENCIL_MASK);
+}
+
+/* Draws the batch, and empties it. */
+static void OpenGl_Flush(void) {
+    if (gBatchLength == 0) {
+        return;
+    }
+    gGl.BindFramebuffer(GL_FRAMEBUFFER, gTarget.framebuffer->framebuffer);
+    gGl.Viewport(0, 0, gTarget.width * gScale, gTarget.height * gScale);
+    gGl.UseProgram(gProgram);
+    gGl.BindVertexArray(gVertexArray);
+    gGl.BindTexture(GL_TEXTURE_2D, gCopy.texture);
+    gGl.Uniform1i(gTexelsDrawnLocation, gBatchState.texels_drawn);
+    OpenGl_Scissor(gBatchState.area);
+    OpenGl_SetBlending(&gBatchState);
+    gGl.BindBuffer(GL_ARRAY_BUFFER, gVertexBuffer);
+    gGl.BufferData(GL_ARRAY_BUFFER, gBatchLength * sizeof(gBatch[0]), gBatch, GL_STREAM_DRAW);
+    if (gBatchState.model == NO_MODEL) {
+        gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
+    } else {
+        OpenGl_DrawModelBatch();
+    }
+    gBatchLength = 0;
+}
+
+/* Adds a part of video memory, its right and bottom exclusive, to what the copy is out of date for. */
+static void OpenGl_MarkStale(s32 left, s32 top, s32 right, s32 bottom) {
+    if (right <= left || bottom <= top) {
+        return;
+    }
+    gStale.left = MIN(gStale.left, left);
+    gStale.top = MIN(gStale.top, top);
+    gStale.right = MAX(gStale.right, right);
+    gStale.bottom = MAX(gStale.bottom, bottom);
+}
+
+/* Whether the copy is out of date for a part of video memory, which may wrap around its right edge. */
+static s32 OpenGl_IsStale(s32 x, s32 y, s32 width, s32 height) {
+    if (x + width > VRAM_WIDTH) {
+        return OpenGl_IsStale(x, y, VRAM_WIDTH - x, height) || OpenGl_IsStale(0, y, x + width - VRAM_WIDTH, height);
+    }
+    return x < gStale.right && x + width > gStale.left && y < gStale.bottom && y + height > gStale.top;
+}
+
+/* Brings the copy up to date if it is out of date for a part of video memory. */
+static void OpenGl_FreshenCopy(s32 x, s32 y, s32 width, s32 height) {
+    if (!OpenGl_IsStale(x, y, width, height)) {
+        return;
+    }
+    OpenGl_Flush();
+    OpenGl_Blit(&gVram, gScale, gStale.left, gStale.top, &gCopy, gScale, gStale.left, gStale.top,
+                gStale.right - gStale.left, gStale.bottom - gStale.top);
+    gStale = gNothing;
+}
+
+/* Brings the copy up to date where a textured primitive reads: its texture page, and its CLUT if it has one. */
+static void OpenGl_FreshenTexture(const GpuStyle *style) {
+    switch (style->texture_depth) {
+    case DEPTH_4_BIT:
+        OpenGl_FreshenCopy(style->page_x, style->page_y, PAGE_WIDTH_4_BIT, PAGE_HEIGHT);
+        OpenGl_FreshenCopy(style->clut_x, style->clut_y, CLUT_WIDTH_4_BIT, 1);
+        break;
+    case DEPTH_8_BIT:
+        OpenGl_FreshenCopy(style->page_x, style->page_y, PAGE_WIDTH_8_BIT, PAGE_HEIGHT);
+        OpenGl_FreshenCopy(style->clut_x, style->clut_y, CLUT_WIDTH_8_BIT, 1);
+        break;
+    default:
+        OpenGl_FreshenCopy(style->page_x, style->page_y, PAGE_WIDTH_15_BIT, PAGE_HEIGHT);
+        break;
+    }
+}
+
+/* An x in video memory scaled across as the style says (see GpuStyle). */
+static float OpenGl_ScaledX(float x, const GpuStyle *style) {
+    return style->horizontal_middle + (x - style->horizontal_middle) * style->horizontal_scale;
+}
+
+/* Where the style's drawing area starts and ends across, scaled if it says. */
+static void OpenGl_AreaAcross(const GpuStyle *style, float *left, float *right) {
+    *left = style->area_left;
+    *right = style->area_right + 1;
+    if (style->squeeze_area) {
+        *left = OpenGl_ScaledX(*left, style);
+        *right = OpenGl_ScaledX(*right, style);
+    }
+}
+
+static BatchState OpenGl_BatchState(const GpuStyle *style, s32 blended, s32 texels_drawn, u32 model) {
+    BatchState state;
+    float left;
+    float right;
+
+    OpenGl_AreaAcross(style, &left, &right);
+    state.blended = blended;
+    state.semi_mode = blended ? style->semi_mode : 0;
+    state.texels_drawn = texels_drawn;
+    state.area.left = lroundf(left * gScale);
+    state.area.top = style->area_top * gScale;
+    state.area.right = lroundf(right * gScale);
+    state.area.bottom = (style->area_bottom + 1) * gScale;
+    state.model = model;
+    return state;
+}
+
+static s32 OpenGl_SameBatchState(const BatchState *a, const BatchState *b) {
+    return a->blended == b->blended && a->semi_mode == b->semi_mode && a->texels_drawn == b->texels_drawn
+        && a->area.left == b->area.left && a->area.top == b->area.top && a->area.right == b->area.right
+        && a->area.bottom == b->area.bottom && a->model == b->model;
+}
+
+/* Adds triangles' vertices to the batch, drawing what is in it first if it is drawn differently or full. */
+static void OpenGl_Add(const OpenGlVertex *vertices, u32 count, BatchState state) {
+    if (gBatchLength > 0 && (!OpenGl_SameBatchState(&state, &gBatchState) || gBatchLength + count > BATCH_CAPACITY)) {
+        OpenGl_Flush();
+    }
+    gBatchState = state;
+    memcpy(&gBatch[gBatchLength], vertices, count * sizeof(vertices[0]));
+    gBatchLength += count;
+}
+
+/*
+ * Draws a primitive's triangles, which cover `bounds`, faces of `model` or
+ * of NO_MODEL. A picture's are no part of video memory, which the copy is
+ * of.
+ */
+static void OpenGl_DrawPrimitive(const OpenGlVertex *vertices, u32 count, GpuBounds bounds, const GpuStyle *style,
+                                 u32 model) {
+    float area_left;
+    float area_right;
+
+    if (style->check_mask) {
+        Port_Fatal("drawing that tests mask bits isn't in the OpenGL renderer");
+    }
+    if (style->textured) {
+        OpenGl_FreshenTexture(style);
+    }
+    if (style->textured && style->semi_transparent) {
+        OpenGl_Add(vertices, count, OpenGl_BatchState(style, FALSE, TEXELS_OPAQUE, model));
+        OpenGl_Add(vertices, count, OpenGl_BatchState(style, TRUE, TEXELS_SEMI_TRANSPARENT, model));
+    } else {
+        OpenGl_Add(vertices, count, OpenGl_BatchState(style, style->semi_transparent, TEXELS_ALL, model));
+    }
+    if (!OpenGl_DrawingVram()) {
+        return;
+    }
+    OpenGl_AreaAcross(style, &area_left, &area_right);
+    OpenGl_MarkStale(MAX(bounds.left, (s32)floorf(area_left)), MAX(bounds.top, style->area_top),
+                     MIN(bounds.right + 1, (s32)ceilf(area_right)), MIN(bounds.bottom, style->area_bottom) + 1);
+}
+
+/*
+ * A vertex, at its exact position if it has one and geometry is drawn
+ * precisely, scaled across as its style says, and in perspective if asked.
+ */
+static OpenGlVertex OpenGl_Vertex(const GpuVertex *vertex, const GpuStyle *style, s32 in_perspective) {
+    OpenGlVertex result = {0};
+
+    if (gPreciseGeometry && vertex->precise) {
+        result.x = OpenGl_ScaledX(vertex->precise_x, style);
+        result.y = vertex->precise_y;
+    } else {
+        result.x = OpenGl_ScaledX(vertex->x, style);
+        result.y = vertex->y;
+    }
+    result.w = in_perspective ? vertex->depth : 1.0f;
+    result.u = vertex->u;
+    result.v = vertex->v;
+    result.texture_page[0] = style->page_x;
+    result.texture_page[1] = style->page_y;
+    result.clut[0] = style->clut_x;
+    result.clut[1] = style->clut_y;
+    result.texture_window[0] = style->window_mask_x;
+    result.texture_window[1] = style->window_mask_y;
+    result.texture_window[2] = style->window_offset_x;
+    result.texture_window[3] = style->window_offset_y;
+    result.color[0] = vertex->r;
+    result.color[1] = vertex->g;
+    result.color[2] = vertex->b;
+    result.texture_depth = style->texture_depth;
+    result.flags = (style->textured ? VERTEX_TEXTURED : 0) | (style->raw_texture ? VERTEX_RAW_TEXTURE : 0)
+                 | (style->dithered ? VERTEX_DITHERED : 0) | (style->set_mask ? VERTEX_SET_MASK : 0)
+                 | (in_perspective ? VERTEX_IN_PERSPECTIVE : 0);
+    return result;
+}
+
+/* Whether a primitive is cut off near the camera: a vertex in perspective is nearer than NEAREST_DRAWN, or behind. */
+static s32 OpenGl_CutNearCamera(const OpenGlVertex *vertices, u32 count) {
+    u32 i;
+
+    for (i = 0; i < count; i++) {
+        if ((vertices[i].flags & VERTEX_IN_PERSPECTIVE) && vertices[i].w < NEAREST_DRAWN) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/*
+ * The pixels a primitive's triangles may cover, from where their vertices
+ * are drawn, which needn't be whole pixels; or, cut off near the camera,
+ * where the triangles' edges may lead off anywhere, all of video memory.
+ */
+static GpuBounds OpenGl_Bounds(const OpenGlVertex *vertices, u32 count) {
+    static const GpuBounds everywhere = {0, 0, VRAM_WIDTH - 1, VRAM_HEIGHT - 1};
+    GpuBounds bounds;
+    u32 i;
+
+    if (OpenGl_CutNearCamera(vertices, count)) {
+        return everywhere;
+    }
+    bounds.left = floorf(vertices[0].x);
+    bounds.right = ceilf(vertices[0].x);
+    bounds.top = floorf(vertices[0].y);
+    bounds.bottom = ceilf(vertices[0].y);
+    for (i = 1; i < count; i++) {
+        bounds.left = MIN(bounds.left, floorf(vertices[i].x));
+        bounds.right = MAX(bounds.right, ceilf(vertices[i].x));
+        bounds.top = MIN(bounds.top, floorf(vertices[i].y));
+        bounds.bottom = MAX(bounds.bottom, ceilf(vertices[i].y));
+    }
+    return bounds;
+}
+
+/* Twice the area of the triangle from a to b to the point (x, y): positive if it turns one way, negative the other. */
+static float OpenGl_TwiceArea(const OpenGlVertex *a, const OpenGlVertex *b, float x, float y) {
+    return (b->x - a->x) * (y - a->y) - (b->y - a->y) * (x - a->x);
+}
+
+/* The unit vector at right angles to a triangle's edge from a to b, away from the triangle. */
+static ScreenVector OpenGl_OutwardNormal(const OpenGlVertex *a, const OpenGlVertex *b, float twice_area) {
+    float across = b->x - a->x;
+    float down = b->y - a->y;
+    float length = sqrtf(across * across + down * down);
+    /* (down, -across) is on the side of the edge where OpenGl_TwiceArea is negative. */
+    float outward = twice_area > 0 ? 1.0f : -1.0f;
+    ScreenVector normal = {outward * down / length, -outward * across / length};
+
+    return normal;
+}
+
+/*
+ * How far a triangle's corner moves to put the edges either side of it
+ * `expansion` further out: along the sum of their outward normals, to where
+ * the moved edges meet, or MITER_LIMIT times `expansion` at most.
+ */
+static ScreenVector OpenGl_CornerOffset(ScreenVector normal_before, ScreenVector normal_after, float expansion) {
+    ScreenVector sum = {normal_before.x + normal_after.x, normal_before.y + normal_after.y};
+    float length = sqrtf(sum.x * sum.x + sum.y * sum.y);
+    /*
+     * The sum is twice the cosine of half the angle between the normals
+     * long, and the moved edges meet `expansion` over that cosine out.
+     */
+    float distance = MIN(2.0f / length, MITER_LIMIT) * expansion;
+    ScreenVector offset = {sum.x / length * distance, sum.y / length * distance};
+
+    return offset;
+}
+
+static float OpenGl_EdgeLength(const OpenGlVertex *a, const OpenGlVertex *b) {
+    return sqrtf((b->x - a->x) * (b->x - a->x) + (b->y - a->y) * (b->y - a->y));
+}
+
+/* How thick a triangle is, from its longest edge to the corner across: twice its area over that edge's length. */
+static float OpenGl_Thickness(const OpenGlVertex vertices[3], float twice_area) {
+    float longest = MAX(OpenGl_EdgeLength(&vertices[0], &vertices[1]),
+                        MAX(OpenGl_EdgeLength(&vertices[1], &vertices[2]),
+                            OpenGl_EdgeLength(&vertices[2], &vertices[0])));
+
+    return longest > 0 ? fabsf(twice_area) / longest : 0.0f;
+}
+
+/* A colour channel carried out past a triangle's corners, which can go past what a channel holds. */
+static u8 OpenGl_ColorChannel(float channel) {
+    return (u8)MIN(MAX(roundf(channel), 0.0f), (float)UINT8_MAX);
+}
+
+/*
+ * The vertex a triangle would have at a point of its plane, outside it or
+ * in it: the texel and colour OpenGL would put there, across the triangle
+ * in perspective. FALSE for a point on or beyond the plane's horizon, which
+ * has none.
+ */
+static s32 OpenGl_Extrapolate(const OpenGlVertex triangle[3], float twice_area, float x, float y,
+                              OpenGlVertex *vertex) {
+    /* The point's barycentric coordinates: how much of each corner it is made of, negative for one it is beyond. */
+    float weights[3];
+    float inverse_w = 0.0f;
+    float u = 0.0f;
+    float v = 0.0f;
+    float color[3] = {0.0f, 0.0f, 0.0f};
+    u32 i;
+    u32 channel;
+
+    for (i = 0; i < 3; i++) {
+        weights[i] = OpenGl_TwiceArea(&triangle[(i + 1) % 3], &triangle[(i + 2) % 3], x, y) / twice_area;
+        /* In perspective, a value over w and 1 over w go straight across the screen, not the value. */
+        inverse_w += weights[i] / triangle[i].w;
+        u += weights[i] * triangle[i].u / triangle[i].w;
+        v += weights[i] * triangle[i].v / triangle[i].w;
+        for (channel = 0; channel < 3; channel++) {
+            color[channel] += weights[i] * triangle[i].color[channel] / triangle[i].w;
+        }
+    }
+    if (inverse_w <= 0) {
+        return FALSE;
+    }
+    vertex->x = x;
+    vertex->y = y;
+    vertex->w = 1.0f / inverse_w;
+    vertex->u = u / inverse_w;
+    vertex->v = v / inverse_w;
+    for (channel = 0; channel < 3; channel++) {
+        vertex->color[channel] = OpenGl_ColorChannel(color[channel] / inverse_w);
+    }
+    return TRUE;
+}
+
+/* The texels a triangle's corners span, for the shader to keep its expanded edges, filtering and rectangles to. */
+static void OpenGl_SetTexelRange(OpenGlVertex vertices[3]) {
+    u16 range[4];
+    u32 i;
+
+    range[0] = MIN(vertices[0].u, MIN(vertices[1].u, vertices[2].u));
+    range[1] = MIN(vertices[0].v, MIN(vertices[1].v, vertices[2].v));
+    range[2] = MAX(vertices[0].u, MAX(vertices[1].u, vertices[2].u));
+    range[3] = MAX(vertices[0].v, MAX(vertices[1].v, vertices[2].v));
+    for (i = 0; i < 3; i++) {
+        memcpy(vertices[i].texel_range, range, sizeof(range));
+    }
+}
+
+/*
+ * A triangle in perspective moved out at each edge by EXPANSION, or by its
+ * thickness if it is thinner, its texels and colours carried out with
+ * them; or left as it is if it is thinner than LEAST_EXPANDED_THICKNESS or
+ * a corner would move past the horizon.
+ */
+static void OpenGl_Expand(OpenGlVertex vertices[3]) {
+    float twice_area = OpenGl_TwiceArea(&vertices[0], &vertices[1], vertices[2].x, vertices[2].y);
+    float thickness = OpenGl_Thickness(vertices, twice_area);
+    float expansion = MIN(EXPANSION, thickness);
+    ScreenVector normals[3];
+    OpenGlVertex expanded[3];
+    u32 i;
+
+    if (thickness < LEAST_EXPANDED_THICKNESS) {
+        return;
+    }
+    /* Edge i runs from corner i to the next, so corner i is between edges i - 1 and i. */
+    for (i = 0; i < 3; i++) {
+        normals[i] = OpenGl_OutwardNormal(&vertices[i], &vertices[(i + 1) % 3], twice_area);
+    }
+    for (i = 0; i < 3; i++) {
+        ScreenVector offset = OpenGl_CornerOffset(normals[(i + 2) % 3], normals[i], expansion);
+
+        expanded[i] = vertices[i];
+        if (!OpenGl_Extrapolate(vertices, twice_area, vertices[i].x + offset.x, vertices[i].y + offset.y,
+                                &expanded[i])) {
+            return;
+        }
+        expanded[i].flags |= VERTEX_EXPANDED;
+    }
+    memcpy(vertices, expanded, sizeof(expanded));
+}
+
+/*
+ * A triangle. One whose three corners the GTE projected is part of a 3D
+ * model or scene: with bilinear filtering its texels are filtered, and in
+ * precise geometry, if their positions are known, it is drawn in
+ * perspective, expanded if solid and not cut off near the camera, and, if
+ * it is a face of a model, hiding and hidden by the model's other faces by
+ * depth. Others, such as text and menus, are drawn flat, even where smooth
+ * motion places their corners at exact positions, and keep their sharp
+ * texels.
+ */
+static void OpenGl_DrawTriangle(const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2, const GpuStyle *style) {
+    s32 projected = v0->projected && v1->projected && v2->projected;
+    s32 in_perspective = projected && gPreciseGeometry && v0->precise && v1->precise && v2->precise;
+    s32 of_model = in_perspective && v0->model == v1->model && v1->model == v2->model;
+    OpenGlVertex vertices[3];
+    u32 i;
+
+    vertices[0] = OpenGl_Vertex(v0, style, in_perspective);
+    vertices[1] = OpenGl_Vertex(v1, style, in_perspective);
+    vertices[2] = OpenGl_Vertex(v2, style, in_perspective);
+    OpenGl_SetTexelRange(vertices);
+    if (gBilinearFiltering && projected) {
+        for (i = 0; i < 3; i++) {
+            vertices[i].flags |= VERTEX_FILTERED;
+        }
+    }
+    if (in_perspective && !style->semi_transparent && !OpenGl_CutNearCamera(vertices, 3)) {
+        OpenGl_Expand(vertices);
+    }
+    OpenGl_DrawPrimitive(vertices, 3, OpenGl_Bounds(vertices, 3), style, of_model ? v0->model : NO_MODEL);
+}
+
+/* A vertex moved across and down, its texel with it. */
+static GpuVertex OpenGl_Moved(const GpuVertex *vertex, s32 across, s32 down) {
+    GpuVertex moved = *vertex;
+
+    moved.x += across;
+    moved.precise_x += across;
+    moved.u += across;
+    moved.y += down;
+    moved.precise_y += down;
+    moved.v += down;
+    return moved;
+}
+
+/* A rectangle, as two triangles, its texels kept to those it spans. */
+static void OpenGl_DrawRectangle(const GpuVertex *corner, s32 width, s32 height, const GpuStyle *style) {
+    GpuVertex top_right = OpenGl_Moved(corner, width, 0);
+    GpuVertex bottom_left = OpenGl_Moved(corner, 0, height);
+    GpuVertex bottom_right = OpenGl_Moved(corner, width, height);
+    OpenGlVertex vertices[6];
+    u32 i;
+
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+    vertices[0] = OpenGl_Vertex(corner, style, FALSE);
+    vertices[1] = OpenGl_Vertex(&top_right, style, FALSE);
+    vertices[2] = OpenGl_Vertex(&bottom_left, style, FALSE);
+    vertices[3] = vertices[1];
+    vertices[4] = vertices[2];
+    vertices[5] = OpenGl_Vertex(&bottom_right, style, FALSE);
+    OpenGl_SetTexelRange(&vertices[0]);
+    OpenGl_SetTexelRange(&vertices[3]);
+    for (i = 0; i < 6; i++) {
+        vertices[i].flags |= VERTEX_RECTANGLE;
+    }
+    OpenGl_DrawPrimitive(vertices, 6, OpenGl_Bounds(vertices, 6), style, NO_MODEL);
+}
+
+/* Transfers that wrap around video memory's edges aren't in this renderer yet. */
+static void OpenGl_CheckInsideVram(const char *transfer, s32 x, s32 y, s32 width, s32 height) {
+    if (x < 0 || y < 0 || x + width > VRAM_WIDTH || y + height > VRAM_HEIGHT) {
+        Port_Fatal("%s %dx%d at (%d, %d) wraps around video memory's edges, which the OpenGL renderer can't do yet",
+                   transfer, width, height, x, y);
+    }
+}
+
+/* A channel of a pixel, as OpenGL takes it: a fraction of the most it can be. */
+static float OpenGl_Channel(u16 pixel, u32 shift) {
+    return (float)((pixel >> shift) & CHANNEL_MAX) / CHANNEL_MAX;
+}
+
+static void OpenGl_Fill(s32 x, s32 y, s32 width, s32 height, u16 pixel) {
+    VramRect scaled = {x * gScale, y * gScale, (x + width) * gScale, (y + height) * gScale};
+
+    OpenGl_CheckInsideVram("a fill of", x, y, width, height);
+    OpenGl_Flush();
+    gGl.BindFramebuffer(GL_FRAMEBUFFER, gTarget.framebuffer->framebuffer);
+    OpenGl_Scissor(scaled);
+    gGl.ClearColor(OpenGl_Channel(pixel, 0), OpenGl_Channel(pixel, GREEN_SHIFT), OpenGl_Channel(pixel, BLUE_SHIFT),
+                   pixel & PIXEL_MASK_BIT ? 1.0f : 0.0f);
+    /* The stencil is cleared to NO_MODEL. */
+    gGl.Clear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    if (OpenGl_DrawingVram()) {
+        OpenGl_MarkStale(x, y, x + width, y + height);
+    }
+}
+
+static void OpenGl_LoadImage(s32 x, s32 y, s32 width, s32 height, const u16 *pixels) {
+    OpenGl_CheckInsideVram("an image of", x, y, width, height);
+    OpenGl_Flush();
+    gGl.BindTexture(GL_TEXTURE_2D, gTransfer.texture);
+    gGl.PixelStorei(GL_UNPACK_ALIGNMENT, sizeof(pixels[0]));
+    gGl.TexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height, GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, pixels);
+    OpenGl_DrawImage(&gTransfer, 1, x, y, x, y, width, height, FULL_OPACITY);
+    OpenGl_MarkStale(x, y, x + width, y + height);
+}
+
+/* Each pixel is read from the copy, at the middle of the square it is drawn as, as the shaders read them. */
+static void OpenGl_StoreImage(s32 x, s32 y, s32 width, s32 height, u16 *pixels) {
+    OpenGl_CheckInsideVram("an image of", x, y, width, height);
+    OpenGl_FreshenCopy(x, y, width, height);
+    OpenGl_Blit(&gCopy, gScale, x, y, &gTransfer, 1, x, y, width, height);
+    gGl.BindFramebuffer(GL_READ_FRAMEBUFFER, gTransfer.framebuffer);
+    gGl.PixelStorei(GL_PACK_ALIGNMENT, sizeof(pixels[0]));
+    gGl.ReadPixels(x, y, width, height, GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, pixels);
+}
+
+static void OpenGl_MoveImage(s32 from_x, s32 from_y, s32 width, s32 height, s32 x, s32 y, s32 set_mask,
+                             s32 check_mask) {
+    if (set_mask || check_mask) {
+        Port_Fatal("MoveImage with mask bits isn't in the OpenGL renderer");
+    }
+    OpenGl_CheckInsideVram("a move from", from_x, from_y, width, height);
+    OpenGl_CheckInsideVram("a move to", x, y, width, height);
+    OpenGl_Flush();
+    OpenGl_FreshenCopy(from_x, from_y, width, height);
+    OpenGl_DrawImage(&gCopy, gScale, from_x, from_y, x, y, width, height, FULL_OPACITY);
+    OpenGl_MarkStale(x, y, x + width, y + height);
+}
+
+static void OpenGl_SetUpProgram(void) {
+    gProgram = Gl_CreateProgram(gVertexShader, gFragmentShader);
+    gGl.UseProgram(gProgram);
+    /* Textures are read from texture unit 0, where the copy is bound. */
+    gGl.Uniform1i(Gl_UniformLocation(gProgram, "vram"), 0);
+    gGl.Uniform1iv(Gl_UniformLocation(gProgram, "dither"), sizeof(gGpuDither) / sizeof(gGpuDither[0][0]),
+                   &gGpuDither[0][0]);
+    gScaleLocation = Gl_UniformLocation(gProgram, "vram_scale");
+    gTrueColorLocation = Gl_UniformLocation(gProgram, "true_color");
+    gTexelsDrawnLocation = Gl_UniformLocation(gProgram, "texels_drawn");
+    gMultisampledLocation = Gl_UniformLocation(gProgram, "multisampled");
+    gTargetOriginLocation = Gl_UniformLocation(gProgram, "target_origin");
+    gTargetSizeLocation = Gl_UniformLocation(gProgram, "target_size");
+    gTakingPixelsLocation = Gl_UniformLocation(gProgram, "taking_pixels");
+
+    gImageProgram = Gl_CreateProgram(gImageVertexShader, gImageFragmentShader);
+    gGl.UseProgram(gImageProgram);
+    gGl.Uniform1i(Gl_UniformLocation(gImageProgram, "image"), 0);
+    gImageScaleLocation = Gl_UniformLocation(gImageProgram, "image_scale");
+    gImageVramScaleLocation = Gl_UniformLocation(gImageProgram, "vram_scale");
+    gImageOriginLocation = Gl_UniformLocation(gImageProgram, "image_origin");
+    gImageDrawnOriginLocation = Gl_UniformLocation(gImageProgram, "drawn_origin");
+}
+
+static void OpenGl_SetUpVertices(void) {
+    u32 i;
+
+    gGl.GenVertexArrays(1, &gVertexArray);
+    gGl.BindVertexArray(gVertexArray);
+    gGl.GenBuffers(1, &gVertexBuffer);
+    gGl.BindBuffer(GL_ARRAY_BUFFER, gVertexBuffer);
+    for (i = 0; i < sizeof(gVertexInputs) / sizeof(gVertexInputs[0]); i++) {
+        const VertexInput *input = &gVertexInputs[i];
+        GLint location = Gl_AttributeLocation(gProgram, input->name);
+        const void *offset = (const void *)input->offset;
+
+        gGl.EnableVertexAttribArray(location);
+        if (input->integer) {
+            gGl.VertexAttribIPointer(location, input->size, input->type, sizeof(OpenGlVertex), offset);
+        } else {
+            /* Not normalized: colours reach the shader as 0 to 255, as the PS1 has them. */
+            gGl.VertexAttribPointer(location, input->size, input->type, GL_FALSE, sizeof(OpenGlVertex), offset);
+        }
+    }
+}
+
+/* Makes video memory at the scale, with the samples, and its copy, which has everything yet to be copied into it. */
+static void OpenGl_CreateVram(void) {
+    s32 width = VRAM_WIDTH * gScale;
+    s32 height = VRAM_HEIGHT * gScale;
+
+    if (gSamples > 1) {
+        gVram = Gl_CreateMultisampledFramebuffer(width, height, gSamples);
+    } else {
+        gVram = Gl_CreateFramebuffer(width, height);
+    }
+    Gl_AddDepthStencil(&gVram, width, height, gSamples);
+    gCopy = Gl_CreateFramebuffer(width, height);
+    gGl.UseProgram(gProgram);
+    gGl.Uniform1i(gScaleLocation, gScale);
+    gGl.Uniform1i(gMultisampledLocation, gSamples > 1);
+    OpenGl_SetTarget(&gVram, 0, 0, VRAM_WIDTH, VRAM_HEIGHT);
+    gStale = gNothing;
+    OpenGl_MarkStale(0, 0, VRAM_WIDTH, VRAM_HEIGHT);
+}
+
+/* Video memory made again at a scale and with samples, holding what it did, and its copy made again. */
+static void OpenGl_RemakeVram(u32 scale, u32 samples) {
+    GlFramebuffer old_vram = gVram;
+    GlFramebuffer old_copy = gCopy;
+    u32 old_scale = gScale;
+
+    OpenGl_FreshenCopy(0, 0, VRAM_WIDTH, VRAM_HEIGHT);
+    gScale = scale;
+    gSamples = samples;
+    OpenGl_CreateVram();
+    OpenGl_DrawImage(&old_copy, old_scale, 0, 0, 0, 0, VRAM_WIDTH, VRAM_HEIGHT, FULL_OPACITY);
+    Gl_DeleteFramebuffer(&old_vram);
+    Gl_DeleteFramebuffer(&old_copy);
+}
+
+static void OpenGl_Init(void) {
+    GLint max_texture_size;
+    GLint max_samples;
+
+    gGl.GetIntegerv(GL_MAX_TEXTURE_SIZE, &max_texture_size);
+    gMaxScale = max_texture_size / VRAM_WIDTH;
+    gGl.GetIntegerv(GL_MAX_SAMPLES, &max_samples);
+    gMaxSamples = max_samples;
+    gTransfer = Gl_CreateFramebuffer(VRAM_WIDTH, VRAM_HEIGHT);
+    OpenGl_SetUpProgram();
+    OpenGl_SetUpVertices();
+    /*
+     * Everything drawn gives the pixels it draws its stencil value: NO_MODEL
+     * but while OpenGl_DrawModelBatch draws. Without a stencil buffer, as
+     * the window's, the stencil test lets everything through.
+     */
+    gGl.Enable(GL_STENCIL_TEST);
+    gGl.StencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    gGl.StencilFunc(GL_ALWAYS, NO_MODEL, STENCIL_MASK);
+    OpenGl_CreateVram();
+    /* Video memory starts out black, as the software renderer's does. */
+    OpenGl_Fill(0, 0, VRAM_WIDTH, VRAM_HEIGHT, 0);
+}
+
+void OpenGlRenderer_SetResolutionScale(u32 scale) {
+    scale = MIN(scale, gMaxScale);
+    if (scale != gScale) {
+        OpenGl_RemakeVram(scale, gSamples);
+    }
+}
+
+void OpenGlRenderer_SetMultisampling(u32 samples) {
+    samples = MIN(samples, gMaxSamples);
+    if (samples != gSamples) {
+        OpenGl_RemakeVram(gScale, samples);
+    }
+}
+
+/*
+ * OpenGL shades each sample on its own with sample shading, for the whole
+ * of every sample: a minimum fraction of 1. It does nothing for a
+ * framebuffer of one sample, as video memory without multisampling is.
+ */
+void OpenGlRenderer_SetSupersampling(s32 supersampling) {
+    if (supersampling == gSupersampling) {
+        return;
+    }
+    OpenGl_Flush();
+    gSupersampling = supersampling;
+    if (supersampling) {
+        gGl.Enable(GL_SAMPLE_SHADING);
+        gGl.MinSampleShading(1.0f);
+    } else {
+        gGl.Disable(GL_SAMPLE_SHADING);
+    }
+}
+
+void OpenGlRenderer_SetTrueColor(s32 true_color) {
+    if (true_color == gTrueColor) {
+        return;
+    }
+    OpenGl_Flush();
+    gTrueColor = true_color;
+    gGl.UseProgram(gProgram);
+    gGl.Uniform1i(gTrueColorLocation, gTrueColor);
+}
+
+/* Primitives already batched keep the geometry they were given. */
+void OpenGlRenderer_SetPreciseGeometry(s32 precise_geometry) {
+    gPreciseGeometry = precise_geometry;
+}
+
+/* Primitives already batched keep the filtering they were given. */
+void OpenGlRenderer_SetBilinearFiltering(s32 bilinear_filtering) {
+    gBilinearFiltering = bilinear_filtering;
+}
+
+static u32 OpenGl_ResolutionScale(void) {
+    return gScale;
+}
+
+/*
+ * Keeps a rectangle of video memory, from the copy brought up to date for
+ * it, at the scale video memory has then: one kept at another scale, or
+ * size, is made again.
+ */
+static void OpenGl_Keep(KeptRectangle *kept, const char *what, s32 x, s32 y, s32 width, s32 height) {
+    OpenGl_CheckInsideVram(what, x, y, width, height);
+    OpenGl_FreshenCopy(x, y, width, height);
+    if (kept->width != width || kept->height != height || kept->scale != gScale) {
+        Gl_DeleteFramebuffer(&kept->framebuffer);
+        kept->framebuffer = Gl_CreateFramebuffer(width * gScale, height * gScale);
+        kept->width = width;
+        kept->height = height;
+        kept->scale = gScale;
+    }
+    kept->x = x;
+    kept->y = y;
+    OpenGl_Blit(&gCopy, gScale, x, y, &kept->framebuffer, gScale, 0, 0, width, height);
+}
+
+/*
+ * The window shows the display as it is now, kept apart from the copy,
+ * which changes as the game draws on. A display of no size, as before the
+ * game sets one, has nothing to keep, and the window shows nothing of it.
+ */
+static GpuFrame OpenGl_KeepDisplay(s32 x, s32 y, s32 width, s32 height) {
+    GpuFrame frame;
+
+    if (width > 0 && height > 0) {
+        OpenGl_Keep(&gDisplayed, "a display of", x, y, width, height);
+    }
+    frame.texture = gDisplayed.framebuffer.texture;
+    frame.scale = gDisplayed.scale;
+    frame.x = 0;
+    frame.y = 0;
+    return frame;
+}
+
+static void OpenGl_KeepPictureStart(u32 slot, s32 x, s32 y, s32 width, s32 height) {
+    OpenGl_Keep(&gPictureStarts[slot], "a picture of", x, y, width, height);
+}
+
+/*
+ * Makes the picture drawn into again unless it is already the size, scale
+ * and samples asked for. Without multisampling there is no second picture,
+ * and no names left of one to delete again later: OpenGL may reuse them.
+ */
+static void OpenGl_MakePicture(s32 width, s32 height) {
+    static const GlFramebuffer none = {0};
+
+    if (gPictureWidth == width && gPictureHeight == height && gPictureScale == gScale && gPictureSamples == gSamples) {
+        return;
+    }
+    Gl_DeleteFramebuffer(&gPicture);
+    Gl_DeleteFramebuffer(&gPictureShown);
+    gPictureShown = none;
+    if (gSamples > 1) {
+        gPicture = Gl_CreateMultisampledFramebuffer(width * gScale, height * gScale, gSamples);
+        gPictureShown = Gl_CreateFramebuffer(width * gScale, height * gScale);
+    } else {
+        gPicture = Gl_CreateFramebuffer(width * gScale, height * gScale);
+    }
+    Gl_AddDepthStencil(&gPicture, width * gScale, height * gScale, gSamples);
+    gPictureWidth = width;
+    gPictureHeight = height;
+    gPictureScale = gScale;
+    gPictureSamples = gSamples;
+}
+
+/* Video memory has drawn all it has been given first, so that nothing meant for it goes into the picture. */
+static void OpenGl_StartPicture(u32 slot) {
+    const KeptRectangle *start = &gPictureStarts[slot];
+
+    OpenGl_Flush();
+    OpenGl_MakePicture(start->width, start->height);
+    OpenGl_SetTarget(&gPicture, start->x, start->y, start->width, start->height);
+    OpenGl_DrawImage(&start->framebuffer, start->scale, 0, 0, start->x, start->y, start->width, start->height,
+                     FULL_OPACITY);
+}
+
+static void OpenGl_DissolvePicture(double fraction) {
+    OpenGl_DrawImage(&gDisplayed.framebuffer, gDisplayed.scale, 0, 0, gTarget.left, gTarget.top, gDisplayed.width,
+                     gDisplayed.height, fraction);
+}
+
+/* A multisampled picture's samples are averaged into one that can be read as a texture. */
+static GpuFrame OpenGl_FinishPicture(void) {
+    GpuFrame picture;
+
+    OpenGl_Flush();
+    OpenGl_SetTarget(&gVram, 0, 0, VRAM_WIDTH, VRAM_HEIGHT);
+    if (gPictureSamples > 1) {
+        OpenGl_Blit(&gPicture, gPictureScale, 0, 0, &gPictureShown, gPictureScale, 0, 0, gPictureWidth,
+                    gPictureHeight);
+        picture.texture = gPictureShown.texture;
+    } else {
+        picture.texture = gPicture.texture;
+    }
+    picture.scale = gPictureScale;
+    picture.x = 0;
+    picture.y = 0;
+    return picture;
+}
+
+const Renderer gOpenGlRenderer = {
+    "OpenGL",
+    OpenGl_Init,
+    OpenGl_DrawTriangle,
+    OpenGl_DrawRectangle,
+    OpenGl_Fill,
+    OpenGl_LoadImage,
+    OpenGl_StoreImage,
+    OpenGl_MoveImage,
+    OpenGl_ResolutionScale,
+    OpenGl_KeepDisplay,
+    OpenGl_KeepPictureStart,
+    OpenGl_StartPicture,
+    OpenGl_DissolvePicture,
+    OpenGl_FinishPicture,
+};

@@ -1,0 +1,13 @@
+# Docker is given only what the build reads, so that a disc image in the
+# repository's folder never reaches it.
+*
+!LICENSE
+!config/symbols.main.txt
+!port/Makefile
+!port/appimage
+!port/fonts
+!port/icon
+!port/include
+!port/release/licenses
+!port/src
+!tools/generate_port_symbols.py

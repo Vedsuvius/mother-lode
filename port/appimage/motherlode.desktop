@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Mother Lode
+Comment=Unofficial PC port of Mega Man Legends 2
+Exec=motherlode
+Icon=motherlode
+Categories=Game;
+Terminal=false

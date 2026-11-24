@@ -1,0 +1,12 @@
+# Game data is never committed.
+/disc/
+*.chd
+*.bin
+*.cue
+*.iso
+*.mcd
+
+# Build output, and the libraries the port's Makefile downloads.
+/port/build/
+/port/external/
+__pycache__/
