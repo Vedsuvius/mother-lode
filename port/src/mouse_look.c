@@ -7,7 +7,7 @@
  * turning animation, and the body catching up with where the player
  * faces. In a frame it didn't move, they read the stick as before. A
  * frame's turn that nothing takes, while the player can't turn, is
- * dropped.
+ * dropped, as is one in a frame the game gives the player no stick.
  *
  * The camera keeps up: following the player, it turns after it no faster
  * than 0x80 a frame (Camera_Follow), and its pitch follows the player's
@@ -109,6 +109,11 @@ void MouseLook_StartFrame(void) {
     Input_TakeMouseMotion(&right, &down);
     MouseLook_SetAxis(&gTurn, right);
     MouseLook_SetAxis(&gTilt, -down);
+}
+
+void MouseLook_DropFrame(void) {
+    gTurn = (AxisTurn){0};
+    gTilt = (AxisTurn){0};
 }
 
 /* This frame's angle along an axis, which only the first call gets; FALSE if the mouse didn't move along it. */

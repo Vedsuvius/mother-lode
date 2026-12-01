@@ -48,4 +48,11 @@ void Interrupts_Enable(void);
 /* Raises the interrupts that are due, unless they are disabled or one is being handled. */
 void Interrupts_Poll(void);
 
+/*
+ * How long until an interrupt is next due to be raised, in seconds: 0 if one
+ * is asked for, or if none can be raised now, as they are disabled or one is
+ * being handled, for whatever waits not to wait on them.
+ */
+double Interrupts_SecondsUntilDue(void);
+
 #endif /* INTERRUPTS_H */

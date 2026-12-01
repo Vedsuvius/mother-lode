@@ -19,7 +19,8 @@ void Port_Poll(void);
 /*
  * What the game does over and over while it waits for the clock, as the
  * libraries do: as Port_Poll, but with the window's
- * Window_PollWhileWaiting, then giving other programs a moment.
+ * Window_PollWhileWaiting, then sleeping until the clock next brings
+ * something.
  */
 void Port_Wait(void);
 

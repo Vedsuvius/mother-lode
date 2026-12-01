@@ -121,10 +121,11 @@ s32 Widescreen_InWorldOrBehind(void);
 
 /*
  * Has a shape among a scene's world, from the edge `left` to the edge
- * `right`, squeezed across about its middle in its style. It depends only
- * on the style, so a shape can be drawn after the layer it was drawn from.
+ * `right`, to a fraction of a pixel, squeezed across about its middle in
+ * its style. It depends only on the style, so a shape can be drawn after
+ * the layer it was drawn from.
  */
-void Widescreen_SqueezeAmongScene(GpuStyle *style, s32 left, s32 right);
+void Widescreen_SqueezeAmongScene(GpuStyle *style, float left, float right);
 
 /* Whether the picture at (x, y) in video memory is a scene's. */
 s32 Widescreen_IsScene(s32 x, s32 y);

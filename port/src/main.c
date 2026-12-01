@@ -12,13 +12,17 @@
 #include "capture.h"
 #include "cloud_rings.h"
 #include "cpu.h"
+#include "crosshair.h"
 #include "disc_choice.h"
 #include "exact_camera.h"
 #include "effects.h"
 #include "fast_loading.h"
 #include "gl.h"
+#include "glow_strands.h"
 #include "gpu.h"
+#include "ground_packets.h"
 #include "gte.h"
+#include "haze.h"
 #include "hud.h"
 #include "input.h"
 #include "interpolation.h"
@@ -33,6 +37,8 @@
 #include "mouse_look.h"
 #include "options_screen.h"
 #include "part_motion.h"
+#include "pickups.h"
+#include "quit.h"
 #include "platform.h"
 #include "player_input.h"
 #include "port.h"
@@ -47,6 +53,7 @@
 #include "video.h"
 #include "widescreen.h"
 #include "window.h"
+#include "world_table.h"
 
 /*
  * The player's files, the settings and the saves, are in the folder SDL
@@ -145,16 +152,23 @@ int main(int argument_count, char **arguments) {
     Snow_Init();
     Effects_Init();
     CloudRings_Init();
+    GlowStrands_Init();
     ScreenFade_Init();
     Shadows_Init();
     MessageMotion_Init();
     TileLayers_Init();
     IslandMap_Init();
+    Pickups_Init();
+    Quit_Init();
+    Crosshair_Init();
+    Haze_Init();
+    WorldTable_Init();
     DiscChoice_Open(argument_count == 2 ? arguments[1] : NULL);
     Mods_Load(gModsFolder);
 
     main_thread = Libapi_Init();
     Boot_LoadExecutable(main_thread);
+    GroundPackets_Init();
     Mods_PointFileTable();
     /* SDL shuts down whenever the port exits, which stops the controller's motors. */
     atexit(SDL_Quit);

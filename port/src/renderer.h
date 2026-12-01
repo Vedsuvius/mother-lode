@@ -55,7 +55,7 @@ typedef struct GpuVertex {
     float precise_x; /* in video memory, the drawing offset added */
     float precise_y;
     float depth; /* how far from the camera, as the GTE's SZ */
-    u32 model;   /* the number of the model it is a corner of, as its record has it (precision.h), or 0 */
+    s32 on_surface; /* it lies on a surface of the world, as its record has it (precision.h) */
 } GpuVertex;
 
 /* The pixels a primitive may cover, inclusive. */
@@ -107,6 +107,8 @@ typedef struct GpuStyle {
     float horizontal_middle;
     s32 squeeze_area;
     s32 own_middle;
+    /* a polygon of the area's ground, its cells or tiles (ground_packets.h), but a tile's back face (gpu.c) */
+    s32 of_ground;
 } GpuStyle;
 
 GpuBounds Gpu_TriangleBounds(const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2);

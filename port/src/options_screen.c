@@ -8,8 +8,8 @@
  * menu's Controls page, and Set Screen, renamed Advanced, its whole menu
  * (menu.h), each going back to the list, as the game's rows do, once the
  * menu closes. The last row, Back, does what the buttons already do, so
- * the port makes it Quit, which asks on the menu's panel before it ends
- * the game.
+ * the port makes it Quit, which asks on the menu's panel whether to go
+ * back to the title or end the game (quit.h).
  *
  * The rows' names are pictures in the screen's texture, which loads with
  * it. As the screen opens, the port draws Controls in Controller's place
@@ -27,7 +27,6 @@
 #include "options_screen.h"
 
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include <SDL3/SDL.h>
@@ -42,6 +41,7 @@
 #include "message_text.h"
 #include "native.h"
 #include "pad.h"
+#include "quit.h"
 #include "symbols.h"
 
 /* func_801DE95C, which runs the screen, and the steps of the Controller, Set Screen and Default rows. */
@@ -62,16 +62,6 @@ static const OverlayCode gDefaultRowCode = {3, 0xE8EAABB9};
 #define LIST_STEP 0x801DEAE4
 static const OverlayCode gListStepCode = {3, 0x1BE5A0B4};
 #define BACK_ROW 8
-
-/* The question Quit asks, starting at No: an answer that ends the game shouldn't be one press away. */
-#define QUIT_YES 0
-#define QUIT_NO 1
-#define QUIT_CHOICES 2
-static const MenuChoice gQuitChoices[QUIT_CHOICES] = {
-    {"Yes", "Ends the game. What was done since it was last saved is lost.", NULL},
-    {"No", "Goes back to the Options screen.", NULL},
-};
-static const MenuPrompts gQuitPrompts = {NULL, "choose", "back"};
 
 /*
  * func_801D82C0, which each row's step starts with, and func_801D82F0,
@@ -399,13 +389,17 @@ static u32 OptionsScreen_Run(u32 screen) {
     return Bridge_CallReplaced(RUN_SCREEN);
 }
 
-/* As func_801DEAE4, but cross on Quit, Back's row, asks before ending the game rather than closing the screen. */
+/*
+ * As func_801DEAE4, but cross on Quit, Back's row, asks where to rather
+ * than closing the screen. For the title, the screen closes as Back closed
+ * it, and the game's menu after it (quit.h).
+ */
 static u32 OptionsScreen_List(u32 screen) {
     const u8 *state = Memory_HostAddress(screen);
 
     if (state[SCREEN_CURSOR] == BACK_ROW && (gMenusPad->pressed & PAD_CROSS)) {
-        if (Menu_Pick("Quit the game?", &gQuitPrompts, gQuitChoices, QUIT_CHOICES, QUIT_NO) == QUIT_YES) {
-            exit(EXIT_SUCCESS);
+        if (Quit_Ask("Goes back to the Options screen.")) {
+            return Bridge_CallReplaced(LIST_STEP);
         }
         return 0;
     }

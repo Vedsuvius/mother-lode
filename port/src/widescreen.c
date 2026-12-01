@@ -372,7 +372,7 @@ s32 Widescreen_InWorldOrBehind(void) {
 }
 
 /* The world is drawn inside its frame's drawing area, so what covers that across covers the frame. */
-void Widescreen_SqueezeAmongScene(GpuStyle *style, s32 left, s32 right) {
+void Widescreen_SqueezeAmongScene(GpuStyle *style, float left, float right) {
     if (left <= style->area_left && right > style->area_right) {
         return;
     }

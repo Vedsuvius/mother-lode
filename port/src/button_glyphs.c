@@ -42,6 +42,7 @@
 #include "primitive.h"
 #include "scratchpad.h"
 #include "symbols.h"
+#include "vram_writes.h"
 
 /* MESSAGE_TEXTURE_PAGE's place in video memory, in 16-bit pixels, each 4 texels. */
 #define FONT_PAGE_X 960
@@ -366,14 +367,24 @@ static s32 ButtonGlyphs_CellV(Cell cell) {
 
 /*
  * The rows of cells the glyphs' pictures are in: read as they are, the
- * English font's texels set, and written back if that changed them.
+ * English font's texels set, and written back if that changed them. Some
+ * screens, such as the status screen, open a message every frame, and
+ * reading video memory back waits for the host's GPU to finish the frame's
+ * drawing, so the rows are read only if something wrote to them since they
+ * were last installed.
  */
 void ButtonGlyphs_Install(void) {
     static u16 pixels[CELL_ROWS * CELL_SIZE * FONT_PAGE_PIXELS];
+    static s32 installed;
+    static u32 installed_after_write;
     s32 top = ButtonGlyphs_CellV(0);
     s32 changed = FALSE;
     u32 cell;
 
+    if (installed && !VramWrites_Since(FONT_PAGE_X, FONT_PAGE_Y + top, FONT_PAGE_PIXELS, CELL_ROWS * CELL_SIZE,
+                                       installed_after_write)) {
+        return;
+    }
     Gpu_StoreImage(FONT_PAGE_X, FONT_PAGE_Y + top, FONT_PAGE_PIXELS, CELL_ROWS * CELL_SIZE, pixels);
     for (cell = 0; cell < CELL_COUNT; cell++) {
         s32 u0 = ButtonGlyphs_CellU(cell);
@@ -396,6 +407,8 @@ void ButtonGlyphs_Install(void) {
     if (changed) {
         Gpu_LoadImage(FONT_PAGE_X, FONT_PAGE_Y + top, FONT_PAGE_PIXELS, CELL_ROWS * CELL_SIZE, pixels);
     }
+    installed = TRUE;
+    installed_after_write = VramWrites_Count();
 }
 
 /* Takes room for a primitive of `words` words from gNextPrimitive, as the game does; returns its address. */

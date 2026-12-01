@@ -18,6 +18,8 @@
 #define KERNEL_COLLISION_PLACE 0x80000620 /* the place the port asks the game's collision code about */
 #define KERNEL_GLYPH_CURSOR 0x80000630 /* where the game's character drawing is told the port's character is */
 #define KERNEL_GLYPH_CHARACTER 0x80000634
+#define KERNEL_COLLISION_FROM 0x80000640 /* where a move the port asks the collision code about starts */
+#define KERNEL_SHOT_PLACE 0x80000650 /* where crosshair.c's shot is as it moves it with the game's code */
 #define KERNEL_INTERRUPT_STACK_TOP 0x80010000
 
 #endif /* KERNEL_MEMORY_H */

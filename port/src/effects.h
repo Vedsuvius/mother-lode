@@ -1,6 +1,8 @@
 #ifndef EFFECTS_H
 #define EFFECTS_H
 
+#include "common.h"
+
 /*
  * The game's effects: sprites such as the buster's shots, candle flames
  * and Data, the glows about the shots and the lock-on reticle's, and
@@ -17,5 +19,8 @@
  * they are.
  */
 void Effects_Init(void);
+
+/* Whether the lock-on reticle was drawn in the frame the game last drew: whether Mega Man is locked on. */
+s32 Effects_ReticleShown(void);
 
 #endif /* EFFECTS_H */

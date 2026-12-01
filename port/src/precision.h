@@ -66,8 +66,12 @@ typedef struct PreciseVertex {
     s16 source[3];
     u8 unique;
     u32 source_address;
-    /* The number of the model being drawn when it was projected (see Gte_StartModel), or 0 if none was. */
-    u32 model;
+    /*
+     * Whether it is a corner of something that lies on a surface of the
+     * world, as a shadow lies on the ground: the OpenGL renderer draws that
+     * over the surface whatever their depths.
+     */
+    s32 on_surface;
     /*
      * Where it is, if the GTE's sums were in the camera's units: where the
      * game's camera saw it, before projecting, and where that is in the
@@ -97,6 +101,14 @@ const PreciseVertex *Precision_InMemory(const u32 *word);
 
 /* Keeps a record beside a word of RAM or the scratchpad. */
 void Precision_SetInMemory(const u32 *word, const PreciseVertex *vertex);
+
+/*
+ * A bit for each word of RAM, then of the scratchpad, then of the port's
+ * own memory, from the lowest bit of the first byte up: set once a record
+ * has been kept beside the word. A word whose bit is clear has no record,
+ * which the recompiler's loads check without a call.
+ */
+const u8 *Precision_WordsKept(void);
 
 /*
  * Copies a word of RAM or the scratchpad to another, as native code's own

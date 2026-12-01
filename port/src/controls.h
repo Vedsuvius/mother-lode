@@ -24,6 +24,8 @@ typedef enum Control {
     CONTROL_TURN_RIGHT,
     CONTROL_STRAFE_LEFT,
     CONTROL_STRAFE_RIGHT,
+    CONTROL_DODGE_LEFT,
+    CONTROL_DODGE_RIGHT,
     CONTROL_INTERACT,
     CONTROL_SKATE,
     CONTROL_JUMP,
@@ -61,7 +63,8 @@ typedef enum ControlKind {
     CONTROL_KIND_WALK,   /* holds the left stick back to part of the way */
     CONTROL_KIND_SKATE,  /* starts and keeps up Mega Man's skates, if he has them on (input.c) */
     CONTROL_KIND_ACTION, /* presses the buttons the game's layout gives an action: `value` is the action */
-    CONTROL_KIND_BUTTON  /* presses a PS1 button: `value` is its PAD_ bit */
+    CONTROL_KIND_BUTTON, /* presses a PS1 button: `value` is its PAD_ bit */
+    CONTROL_KIND_DODGE   /* holds Jump, and leaves a strafe for the side hop (input.c): `value` is the strafe's Control */
 } ControlKind;
 
 typedef enum StickPush {

@@ -27,6 +27,10 @@
 Settings gSettings;
 /* fps_cap's values in the file. */
 static const char *const gFpsCapNames[FPS_CAP_COUNT] = {"30", "60", "144", "165", "display", "unlimited"};
+/* crystals_last's and refills_last's values in the file. */
+static const char *const gDropsLastNames[DROPS_LAST_COUNT] = {"normal", "double", "triple", "room"};
+/* draw_distance's values in the file. */
+static const char *const gDrawDistanceNames[DRAW_DISTANCE_COUNT] = {"game", "extended", "far", "farthest"};
 /* A binding's setting is named by its column's prefix and its control's name, such as "key_jump". */
 static const char *const gColumnPrefixes[COLUMN_COUNT] = {"key_", "alternate_key_", "controller_"};
 static const char *gPath;
@@ -64,9 +68,16 @@ static void Settings_SetDefaults(void) {
     gSettings.bilinear_filtering = FALSE;
     gSettings.widescreen = FALSE;
     gSettings.full_detail_models = TRUE;
-    gSettings.extended_draw_distance = TRUE;
+    gSettings.draw_distance = DRAW_DISTANCE_EXTENDED;
+    gSettings.fog = TRUE;
+    gSettings.haze = TRUE;
+    gSettings.drop_shadows = FALSE;
     gSettings.fast_loading = TRUE;
+    gSettings.skip_opening = FALSE;
     gSettings.camera_collision = FALSE;
+    gSettings.crystals_last = DROPS_LAST_NORMAL;
+    gSettings.refills_last = DROPS_LAST_NORMAL;
+    gSettings.crosshair = FALSE;
     gSettings.fps_cap = FPS_CAP_DISPLAY;
     gSettings.show_fps = FALSE;
     gSettings.fullscreen = gSteamDeck;
@@ -75,6 +86,7 @@ static void Settings_SetDefaults(void) {
     Controls_SetControllerDefaults(gSettings.bindings);
     gSettings.mouse_sensitivity = MOUSE_SENSITIVITY_DEFAULT;
     gSettings.stick_turn_speed = STICK_TURN_SPEED_GAME;
+    gSettings.jump_and_move_dodge = TRUE;
 }
 
 /* Text without the white space around it, in place. */
@@ -125,12 +137,44 @@ static s32 Settings_ParseFpsCap(const char *value, FpsCap *cap) {
     return FALSE;
 }
 
+static s32 Settings_ParseDropsLast(const char *value, DropsLast *last) {
+    for (*last = 0; *last < DROPS_LAST_COUNT; (*last)++) {
+        if (strcmp(value, gDropsLastNames[*last]) == 0) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static s32 Settings_ParseDrawDistance(const char *value, DrawDistance *distance) {
+    for (*distance = 0; *distance < DRAW_DISTANCE_COUNT; (*distance)++) {
+        if (strcmp(value, gDrawDistanceNames[*distance]) == 0) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static s32 Settings_ParseYesNo(const char *value, s32 *yes) {
     if (strcmp(value, "yes") == 0 || strcmp(value, "no") == 0) {
         *yes = strcmp(value, "yes") == 0;
         return TRUE;
     }
     return FALSE;
+}
+
+/*
+ * extended_draw_distance, which files from before draw_distance have in its
+ * place: yes for extended, no for game. Saving writes draw_distance instead.
+ */
+static s32 Settings_ParseExtendedDrawDistance(const char *value, DrawDistance *distance) {
+    s32 extended;
+
+    if (!Settings_ParseYesNo(value, &extended)) {
+        return FALSE;
+    }
+    *distance = extended ? DRAW_DISTANCE_EXTENDED : DRAW_DISTANCE_GAME;
+    return TRUE;
 }
 
 /* The control a setting's name gives after its prefix, such as "jump" in "key_jump", or CONTROL_COUNT. */
@@ -178,11 +222,32 @@ static s32 Settings_ParseBinding(const char *value, BindingColumn column, Bindin
     return Controls_ParseKeyboardBinding(value, binding);
 }
 
+/*
+ * Settings the port once had and has taken out. A file an older build
+ * wrote may still have them: they are skipped, and the file loses them
+ * the next time it is written.
+ */
+static const char *const gTakenOutSettings[] = {"backpedal", "smooth_motion", "invert_camera_y", "mouse_speed"};
+
+static s32 Settings_IsTakenOut(const char *name) {
+    u32 i;
+
+    for (i = 0; i < sizeof(gTakenOutSettings) / sizeof(gTakenOutSettings[0]); i++) {
+        if (strcmp(name, gTakenOutSettings[i]) == 0) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static void Settings_Set(const char *name, const char *value, u32 line_number) {
     BindingColumn column;
     Control control = Settings_BindingNamed(name, &column);
     s32 valid;
 
+    if (Settings_IsTakenOut(name)) {
+        return;
+    }
     if (control != CONTROL_COUNT) {
         valid = Settings_ParseBinding(value, column, &gSettings.bindings[control][column]);
     } else if (strcmp(name, "disc_image") == 0) {
@@ -199,6 +264,8 @@ static void Settings_Set(const char *name, const char *value, u32 line_number) {
     } else if (strcmp(name, "stick_turn_speed") == 0) {
         valid = Settings_ParseWholeNumber(value, STICK_TURN_SPEED_GAME, STICK_TURN_SPEED_MAX,
                                           &gSettings.stick_turn_speed);
+    } else if (strcmp(name, "jump_and_move_dodge") == 0) {
+        valid = Settings_ParseYesNo(value, &gSettings.jump_and_move_dodge);
     } else if (strcmp(name, "resolution_scale") == 0) {
         valid = Settings_ParseResolutionScale(value, &gSettings.resolution_scale);
     } else if (strcmp(name, "true_color") == 0) {
@@ -215,12 +282,28 @@ static void Settings_Set(const char *name, const char *value, u32 line_number) {
         valid = Settings_ParseYesNo(value, &gSettings.widescreen);
     } else if (strcmp(name, "full_detail_models") == 0) {
         valid = Settings_ParseYesNo(value, &gSettings.full_detail_models);
+    } else if (strcmp(name, "draw_distance") == 0) {
+        valid = Settings_ParseDrawDistance(value, &gSettings.draw_distance);
     } else if (strcmp(name, "extended_draw_distance") == 0) {
-        valid = Settings_ParseYesNo(value, &gSettings.extended_draw_distance);
+        valid = Settings_ParseExtendedDrawDistance(value, &gSettings.draw_distance);
+    } else if (strcmp(name, "fog") == 0) {
+        valid = Settings_ParseYesNo(value, &gSettings.fog);
+    } else if (strcmp(name, "haze") == 0) {
+        valid = Settings_ParseYesNo(value, &gSettings.haze);
+    } else if (strcmp(name, "drop_shadows") == 0) {
+        valid = Settings_ParseYesNo(value, &gSettings.drop_shadows);
     } else if (strcmp(name, "fast_loading") == 0) {
         valid = Settings_ParseYesNo(value, &gSettings.fast_loading);
+    } else if (strcmp(name, "skip_opening") == 0) {
+        valid = Settings_ParseYesNo(value, &gSettings.skip_opening);
     } else if (strcmp(name, "camera_collision") == 0) {
         valid = Settings_ParseYesNo(value, &gSettings.camera_collision);
+    } else if (strcmp(name, "crystals_last") == 0) {
+        valid = Settings_ParseDropsLast(value, &gSettings.crystals_last);
+    } else if (strcmp(name, "refills_last") == 0) {
+        valid = Settings_ParseDropsLast(value, &gSettings.refills_last);
+    } else if (strcmp(name, "crosshair") == 0) {
+        valid = Settings_ParseYesNo(value, &gSettings.crosshair);
     } else if (strcmp(name, "fps_cap") == 0) {
         valid = Settings_ParseFpsCap(value, &gSettings.fps_cap);
     } else if (strcmp(name, "show_fps") == 0) {
@@ -290,6 +373,10 @@ static void Settings_SaveControls(FILE *file) {
     fprintf(file, "# How fast a controller's stick turns, as a percentage of the game's own speed, %d to %d.\n",
             STICK_TURN_SPEED_GAME, STICK_TURN_SPEED_MAX);
     fprintf(file, "stick_turn_speed = %u\n\n", gSettings.stick_turn_speed);
+    fputs("# Whether jumping while moving sideways hops sideways, the game's own dodge, yes or no. Without, only\n",
+          file);
+    fputs("# Dodge left, Dodge right and Strafe do.\n", file);
+    fprintf(file, "jump_and_move_dodge = %s\n\n", gSettings.jump_and_move_dodge ? "yes" : "no");
     fprintf(file, "# The keyboard's bindings, and use_mouse, that Reset controls puts back: %s or %s.\n",
             Controls_SchemeName(SCHEME_KEYBOARD_AND_MOUSE), Controls_SchemeName(SCHEME_KEYBOARD_ONLY));
     fprintf(file, "control_scheme = %s\n\n", Controls_SchemeName(gSettings.control_scheme));
@@ -329,7 +416,7 @@ void Settings_Save(void) {
     fputs("# Whether to keep colours at 8 bits a channel, undithered, rather than the PS1's 5, yes or no.\n", file);
     fprintf(file, "true_color = %s\n\n", gSettings.true_color ? "yes" : "no");
     fputs("# Whether to draw polygons where the GTE really put them, without wobbling, with their textures in\n", file);
-    fputs("# perspective and each model's parts in front of each other as they are, yes or no.\n", file);
+    fputs("# perspective and whatever is nearer always in front, yes or no.\n", file);
     fprintf(file, "precise_geometry = %s\n\n", gSettings.precise_geometry ? "yes" : "no");
     fputs("# Whether to work out each of msaa's samples of a pixel on its own, which smooths the shimmer of\n", file);
     fputs("# textures and the edges of their see-through parts too, for that many times the work, yes or no.\n", file);
@@ -346,19 +433,45 @@ void Settings_Save(void) {
     fputs("# Whether to draw every character, object and piece of the ground at its finest model, however far\n", file);
     fputs("# away, rather than at the coarser ones the game swaps in with distance, yes or no.\n", file);
     fprintf(file, "full_detail_models = %s\n\n", gSettings.full_detail_models ? "yes" : "no");
-    fputs("# Whether to draw the world as far off as the game draws it anywhere, short of where its fog\n", file);
-    fputs("# hides everything, rather than only as far as each area says, yes or no.\n", file);
-    fprintf(file, "extended_draw_distance = %s\n\n", gSettings.extended_draw_distance ? "yes" : "no");
+    fputs("# How far off to draw the world, short of where the ruins' fog hides everything: game, as far as each\n",
+          file);
+    fputs("# area says; extended, as far as the game draws anywhere; far, twice that; or farthest, as far as the\n",
+          file);
+    fputs("# PS1's depth reaches, the whole of most areas.\n", file);
+    fprintf(file, "draw_distance = %s\n\n", gDrawDistanceNames[gSettings.draw_distance]);
+    fputs("# Whether the ruins fade into darkness with distance, as the game has them, yes or no. Without, each\n",
+          file);
+    fputs("# room shows all the way back, drawn as far off as the game draws anywhere.\n", file);
+    fprintf(file, "fog = %s\n\n", gSettings.fog ? "yes" : "no");
+    fputs("# Whether what is far off above ground fades paler with distance, as the game has it, yes or no.\n", file);
+    fputs("# Without, it keeps its colours, drawn as far off as the game draws anywhere.\n", file);
+    fprintf(file, "haze = %s\n\n", gSettings.haze ? "yes" : "no");
+    fputs("# Whether the crystals and refills enemies leave have a round shadow, yes or no. The game has none.\n",
+          file);
+    fprintf(file, "drop_shadows = %s\n\n", gSettings.drop_shadows ? "yes" : "no");
     fputs("# Whether to load as fast as the game takes its files in, rather than at the PS1's disc speed, with the\n",
           file);
     fputs("# music and the screen fading out faster between areas, yes or no. Audio played straight from the\n",
           file);
     fputs("# disc, such as voices, keeps its pace.\n", file);
     fprintf(file, "fast_loading = %s\n\n", gSettings.fast_loading ? "yes" : "no");
+    fputs("# Whether the game goes from the logos it starts with to the title, without the opening, yes or no.\n",
+          file);
+    fputs("# The opening New Game plays still plays.\n", file);
+    fprintf(file, "skip_opening = %s\n\n", gSettings.skip_opening ? "yes" : "no");
     fputs("# Whether the camera stops at walls, nearer Mega Man, yes or no. The original game lets it go through\n",
           file);
     fputs("# them and look in from outside the room, where nothing is drawn.\n", file);
     fprintf(file, "camera_collision = %s\n\n", gSettings.camera_collision ? "yes" : "no");
+    fputs("# How long the refractor crystals enemies leave lie there before they vanish: normal, as the game has\n",
+          file);
+    fputs("# them, double or triple as long, or room, until Mega Man leaves the room.\n", file);
+    fprintf(file, "crystals_last = %s\n\n", gDropsLastNames[gSettings.crystals_last]);
+    fputs("# The same for the life and energy refills enemies leave, which change the game's balance more.\n", file);
+    fprintf(file, "refills_last = %s\n\n", gDropsLastNames[gSettings.refills_last]);
+    fputs("# Whether a dot shows where Mega Man's shots go while he fires, unless he is locked on, yes or no.\n",
+          file);
+    fprintf(file, "crosshair = %s\n\n", gSettings.crosshair ? "yes" : "no");
     fputs("# The most pictures to show a second: 30, 60, 144 or 165; display, as many as the monitor shows; or\n",
           file);
     fputs("# unlimited, as many as can be drawn, without vsync. Above 30, pictures are drawn between the game's\n",
@@ -406,6 +519,21 @@ void Settings_StepMsaa(s32 step) {
 
 void Settings_StepFpsCap(s32 step) {
     gSettings.fps_cap = Settings_StepAround(gSettings.fps_cap, step, FPS_CAP_COUNT);
+    Settings_Save();
+}
+
+void Settings_StepCrystalsLast(s32 step) {
+    gSettings.crystals_last = Settings_StepAround(gSettings.crystals_last, step, DROPS_LAST_COUNT);
+    Settings_Save();
+}
+
+void Settings_StepRefillsLast(s32 step) {
+    gSettings.refills_last = Settings_StepAround(gSettings.refills_last, step, DROPS_LAST_COUNT);
+    Settings_Save();
+}
+
+void Settings_StepDrawDistance(s32 step) {
+    gSettings.draw_distance = Settings_StepAround(gSettings.draw_distance, step, DRAW_DISTANCE_COUNT);
     Settings_Save();
 }
 
@@ -460,5 +588,6 @@ void Settings_ResetControls(void) {
     Controls_SetControllerDefaults(gSettings.bindings);
     gSettings.mouse_sensitivity = MOUSE_SENSITIVITY_DEFAULT;
     gSettings.stick_turn_speed = STICK_TURN_SPEED_GAME;
+    gSettings.jump_and_move_dodge = TRUE;
     Settings_Save();
 }

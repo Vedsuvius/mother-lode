@@ -55,6 +55,19 @@ void Input_SetMenuOpen(s32 open);
 /* The mouse's wheel turned this many whole steps, up for above 0, as SDL's events report it. */
 void Input_TurnWheel(s32 steps);
 
+/* Whether the right stick, as last read, is the mouse's push rather than a controller's. */
+s32 Input_MousePushesRightStick(void);
+
+/* Whether Strafe Left or Strafe Right was held at the last reading. */
+s32 Input_StrafeHeld(void);
+
+/*
+ * The strafe a Dodge control's last press left for the game's next look
+ * for a side hop, which it takes: CONTROL_STRAFE_LEFT or
+ * CONTROL_STRAFE_RIGHT, or CONTROL_COUNT for none.
+ */
+Control Input_TakeDodge(void);
+
 /* How far the mouse has moved, in its pixels, while the game had it, since the last call. */
 void Input_TakeMouseMotion(float *right, float *down);
 

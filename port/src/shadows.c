@@ -4,6 +4,7 @@
 #include "interpolation.h"
 #include "memory.h"
 #include "native.h"
+#include "pickups.h"
 #include "precision.h"
 #include "scratchpad.h"
 
@@ -52,7 +53,8 @@ static const Unk80087DB0 *Shadows_EntryAt(const s16 middle[3], const Unk80087DB0
  * Has each corner of a quad be found in the frame before as that corner of
  * a shadow of its size: one of another size, as an object of another kind
  * casts, is never taken for it. Each is kept as projected as what it is,
- * among this frame's corners.
+ * among this frame's corners, and as lying on the ground (see
+ * PreciseVertex.on_surface).
  */
 static void Shadows_Identify(const u32 *quad, const Unk80087DB0 *end) {
     const PreciseVertex *first = Precision_InMemory(Shadows_Point(quad, 0));
@@ -84,17 +86,24 @@ static void Shadows_Identify(const u32 *quad, const Unk80087DB0 *end) {
         identified.source[0] = corner;
         identified.source[1] = entry->unk0 & SIZE_MASK;
         identified.source[2] = 0;
+        identified.on_surface = TRUE;
         Precision_SetInMemory(Shadows_Point(quad, corner), &identified);
         Interpolation_NoteProjected(&identified);
     }
 }
 
-/* As func_8003B4F8, which empties the list of entries, then gives each corner of the quads it made what it is. */
+/*
+ * As func_8003B4F8, which empties the list of entries, with the drops'
+ * shadows added to it first, then gives each corner of the quads it made
+ * what it is.
+ */
 static void Shadows_Draw(void) {
-    const Unk80087DB0 *end = D_1F800070;
+    const Unk80087DB0 *end;
     const u32 *quad = gNextPrimitive;
     const u32 *quads_end;
 
+    Pickups_AddShadows();
+    end = D_1F800070;
     Bridge_CallReplaced(DRAW_SHADOWS);
     quads_end = gNextPrimitive;
     for (; quad < quads_end; quad += QUAD_WORDS) {

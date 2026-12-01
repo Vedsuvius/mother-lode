@@ -9,7 +9,6 @@
 #include "camera.h"
 #include "camera_collision.h"
 #include "geometry.h"
-#include "gte.h"
 #include "memory.h"
 #include "native.h"
 #include "object.h"
@@ -579,29 +578,13 @@ static void ExactCamera_DrawPlayer(void) {
     ExactCamera_RunAtPlace(gPlayerDrawAddress, &player->object);
 }
 
-/* Runs the game's function at `address`, whose drawing of `object` is one model (Gte_StartModel). */
-static void ExactCamera_RunModelAtPlace(u32 address, const Object *object) {
-    Gte_StartModel();
-    ExactCamera_RunAtPlace(address, object);
-    Gte_EndModel();
-}
-
 static void ExactCamera_DrawBoned(Object20 *object, u8 *animation_data) {
     ExactCamera_AddBones(object);
-    ExactCamera_RunModelAtPlace(gDrawBonedAddress, &object->object);
+    ExactCamera_RunAtPlace(gDrawBonedAddress, &object->object);
 }
 
 static void ExactCamera_DrawRigid(Object *object, u8 *animation_data) {
-    ExactCamera_RunModelAtPlace(gDrawRigidAddress, object);
-}
-
-/* func_80023434, which Player_Draw calls to draw all the player's parts: they are one model. */
-#define DRAW_PLAYER_PARTS 0x80023434
-
-static void ExactCamera_DrawPlayerParts(void) {
-    Gte_StartModel();
-    Bridge_CallReplaced(DRAW_PLAYER_PARTS);
-    Gte_EndModel();
+    ExactCamera_RunAtPlace(gDrawRigidAddress, object);
 }
 
 void ExactCamera_Init(void) {
@@ -619,7 +602,6 @@ void ExactCamera_Init(void) {
     Native_Register(gPlayerDrawAddress, NATIVE_FUNCTION(ExactCamera_DrawPlayer));
     Native_Register(gDrawBonedAddress, NATIVE_FUNCTION(ExactCamera_DrawBoned));
     Native_Register(gDrawRigidAddress, NATIVE_FUNCTION(ExactCamera_DrawRigid));
-    Native_Register(DRAW_PLAYER_PARTS, NATIVE_FUNCTION(ExactCamera_DrawPlayerParts));
 }
 
 s32 ExactCamera_See(const double view[3], double exact_view[3]) {

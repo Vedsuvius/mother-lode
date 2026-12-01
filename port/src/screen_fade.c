@@ -4,6 +4,7 @@
 #include "display.h"
 #include "memory.h"
 #include "native.h"
+#include "primitive.h"
 #include "scratchpad.h"
 #include "screen_motion.h"
 #include "symbols.h"
@@ -14,9 +15,6 @@
 /* The word of a fade's rectangle with its colour, after its tag, and the colour's bits there. */
 #define TILE_COLOR_WORD 1
 #define COLOR_BITS 0xFFFFFF
-
-/* A primitive's tag: how many words of GPU commands follow it, in its top 8 bits. */
-#define TAG_LENGTH_SHIFT 24
 
 /* The kinds of GPU command that draw, in a command's top three bits, as an effect's primitives have them. */
 #define COMMAND_KIND_SHIFT 29

@@ -574,6 +574,23 @@ static u16 *ButtonPictures_Copy(const u16 *pixels, s32 width, s32 height) {
     return gCopy;
 }
 
+/*
+ * Whether pixels `width` by `height` have room for any picture. Most loads
+ * have none, such as the two strips 8 lines high the game loads every
+ * frame, and looking at each of their texels for each picture took a few
+ * percent of the game's work.
+ */
+static s32 ButtonPictures_RoomForAny(s32 width, s32 height) {
+    u32 i;
+
+    for (i = 0; i < SDL_arraysize(gKinds); i++) {
+        if (gKinds[i].width <= width * TEXELS_PER_PIXEL && ButtonPictures_TextureHeight(&gKinds[i]) <= height) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 const u16 *ButtonPictures_Loading(s32 x, s32 y, s32 width, s32 height, const u16 *pixels) {
     u16 *copy = NULL;
     u32 i;
@@ -581,6 +598,9 @@ const u16 *ButtonPictures_Loading(s32 x, s32 y, s32 width, s32 height, const u16
     s32 v;
 
     ButtonPictures_ForgetCovered(x, y, width, height);
+    if (!ButtonPictures_RoomForAny(width, height)) {
+        return pixels;
+    }
     for (v = 0; v < height; v++) {
         for (u = 0; u < width * TEXELS_PER_PIXEL; u++) {
             for (i = 0; i < SDL_arraysize(gKinds); i++) {

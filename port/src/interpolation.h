@@ -28,9 +28,10 @@
  * past it (exact_camera.h): a corner not in the frame before stays at its
  * place in the world, so the ground coming into view as the camera turns
  * meets the ground already in it. The ground is drawn wider than the view
- * (ground_view.h), for what the camera has turned away from; when it turns
- * further than that in a frame, the frame before's world that stood still,
- * past the frame's edges, is drawn under it. What only the game's camera
+ * (ground_view.h), for what the camera has turned away from, but the game
+ * leaves out each face wholly off the screen, so while the camera moves,
+ * the frame before's world that stands still past the frame's edges is
+ * drawn under it. What only the game's camera
  * sees, such as a menu's models, which have cameras of their own, moves in
  * the game camera's view. Corners the GTE didn't project exactly, and those
  * the game placed itself, go with the corners of their triangle that it
@@ -50,7 +51,9 @@
  *
  * A frame is shown as the game drew it where it can't be drawn again: when
  * something besides its triangles, rectangles and fills went into its
- * buffer, or nothing in it moves or changes; after the exact camera cuts;
+ * buffer, or into video memory it reads texels from, as the pause screen
+ * copies the frame over textures and loads them back as it ends; or nothing
+ * in it moves or changes; after the exact camera cuts;
  * and when it has been shown longer than the frame before, or that one
  * longer than any frame should take, as across a pause.
  */
@@ -117,7 +120,7 @@ void Interpolation_KeepLine(const GpuVertex *from, const GpuVertex *to, const Co
                             const GpuStyle *style);
 void Interpolation_KeepFill(s32 x, s32 y, s32 width, s32 height, u16 pixel);
 
-/* Pixels sent to video memory, or moved within it, which a frame drawn again can't have. */
+/* Pixels sent to video memory, or moved within it, which a frame drawn again can't have, or read texels from. */
 void Interpolation_NoteTransfer(s32 x, s32 y, s32 width, s32 height);
 
 /*
@@ -135,5 +138,16 @@ void Interpolation_ShowDisplay(const GpuDisplay *display, double seconds);
  * size of the display at the resolution scale; FALSE to show video memory.
  */
 s32 Interpolation_Picture(double seconds, GpuFrame *picture);
+
+#ifdef DEVELOPMENT
+/*
+ * Writes the triangles of the frame shown to the text file at `path`, one
+ * a line in the order the GPU drew them, with each corner's pixel and,
+ * where it has one, its exact position: FALSE, with SDL's error saying
+ * why, if the file can't be written. Frames are kept only while they are
+ * drawn between the game's (an fps cap above 30), else the file is empty.
+ */
+s32 Interpolation_WriteShown(const char *path);
+#endif
 
 #endif /* INTERPOLATION_H */

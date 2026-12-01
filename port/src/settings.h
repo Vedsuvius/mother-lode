@@ -43,6 +43,33 @@ typedef enum FpsCap {
     FPS_CAP_COUNT
 } FpsCap;
 
+/*
+ * crystals_last's and refills_last's choices, in the menu's order: how
+ * long what enemies leave lies there before it vanishes, as the game has
+ * it, twice or three times as long, or until Mega Man leaves the room (see
+ * pickups.h).
+ */
+typedef enum DropsLast {
+    DROPS_LAST_NORMAL,
+    DROPS_LAST_DOUBLE,
+    DROPS_LAST_TRIPLE,
+    DROPS_LAST_ROOM,
+    DROPS_LAST_COUNT
+} DropsLast;
+
+/*
+ * draw_distance's choices, in the menu's order: how far off the world is
+ * drawn, as the game sets it for each area, as far as it draws anywhere,
+ * or further, which the game never does (see draw_distance.h).
+ */
+typedef enum DrawDistance {
+    DRAW_DISTANCE_GAME,
+    DRAW_DISTANCE_EXTENDED,
+    DRAW_DISTANCE_FAR,
+    DRAW_DISTANCE_FARTHEST,
+    DRAW_DISTANCE_COUNT
+} DrawDistance;
+
 typedef struct Settings {
     char disc_image[PLATFORM_PATH_SIZE]; /* the disc image chosen to play, or empty (see disc_choice.h) */
     u32 resolution_scale;       /* how many times the PS1's resolution to draw at, or RESOLUTION_SCALE_AUTOMATIC */
@@ -53,9 +80,16 @@ typedef struct Settings {
     s32 bilinear_filtering;     /* see Gpu_SetBilinearFiltering */
     s32 widescreen;             /* to fill a window wider than the TV's shape, showing more of the scene (see video.c) */
     s32 full_detail_models;     /* see ModelDetail_SetFull */
-    s32 extended_draw_distance; /* see DrawDistance_SetExtended */
+    DrawDistance draw_distance;
+    s32 fog;                    /* see Gte_SetFog */
+    s32 haze;                   /* see haze.h */
+    s32 drop_shadows;           /* see Pickups_AddShadows */
     s32 fast_loading;           /* see fast_loading.h */
+    s32 skip_opening;           /* to go from the boot logos to the title without the opening (see player_input.c) */
     s32 camera_collision;       /* see camera_collision.h */
+    DropsLast crystals_last; /* for refractor crystals */
+    DropsLast refills_last;  /* for life and energy refills */
+    s32 crosshair; /* see crosshair.h */
     FpsCap fps_cap;             /* how many pictures to show a second, and whether between the game's frames */
     s32 show_fps;               /* to show how many pictures the window shows a second (see fps_counter.h) */
     s32 fullscreen;
@@ -64,6 +98,7 @@ typedef struct Settings {
     s32 use_mouse; /* whether a click gives the game the mouse (see Input_Read) */
     u32 mouse_sensitivity;
     u32 stick_turn_speed;
+    s32 jump_and_move_dodge; /* jumping while moving sideways dodges, as the game has it (player_input.c) */
 } Settings;
 
 extern Settings gSettings;
@@ -88,6 +123,9 @@ void Settings_Toggle(s32 *setting);
 void Settings_StepResolutionScale(s32 step);
 void Settings_StepMsaa(s32 step);
 void Settings_StepFpsCap(s32 step);
+void Settings_StepCrystalsLast(s32 step);
+void Settings_StepRefillsLast(s32 step);
+void Settings_StepDrawDistance(s32 step);
 void Settings_StepMouseSensitivity(s32 step);
 void Settings_StepStickTurnSpeed(s32 step);
 /* Changing the control scheme puts the keyboard's bindings, and whether the mouse is used, back as it has them. */

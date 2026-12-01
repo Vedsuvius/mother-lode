@@ -5,6 +5,7 @@
 
 #include "gl.h"
 #ifdef DEVELOPMENT
+#include "interpolation.h"
 #include "memory.h"
 #endif
 #include "menu_font.h"
@@ -115,6 +116,10 @@ static bool Capture_Take(char *folder, const GpuFrame *frame, const GpuDisplay *
     }
 #ifdef DEVELOPMENT
     if (!Capture_WriteMemory(folder)) {
+        return false;
+    }
+    snprintf(path, sizeof(path), "%striangles.txt", folder);
+    if (!Interpolation_WriteShown(path)) {
         return false;
     }
 #endif

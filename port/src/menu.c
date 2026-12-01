@@ -2,7 +2,8 @@
  * The settings menu: a panel of tabs, Display, Graphics, Game and
  * Controls, each listing its settings one to a line, with the one chosen
  * highlighted and what it does written below. Up and down choose one;
- * left and right, or cross, change it, and cross on Quit ends the port.
+ * left and right, or cross, change it, and cross on Quit asks where to
+ * (quit.h).
  * The menu's tab buttons (input.h), Tab and Shift+Tab or a controller's
  * shoulder buttons, go to the next tab or the one before, going round;
  * circle or the menu button closes the menu. A direction held repeats. A
@@ -27,7 +28,6 @@
 #include "menu.h"
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "controls.h"
@@ -38,6 +38,7 @@
 #include "platform.h"
 #include "port.h"
 #include "product.h"
+#include "quit.h"
 #include "settings.h"
 #include "window.h"
 
@@ -108,6 +109,9 @@ typedef enum MenuItemKind {
     MENU_ITEM_RESOLUTION_SCALE,
     MENU_ITEM_MSAA,
     MENU_ITEM_FPS_CAP,
+    MENU_ITEM_CRYSTALS_LAST,
+    MENU_ITEM_REFILLS_LAST,
+    MENU_ITEM_DRAW_DISTANCE,
     MENU_ITEM_QUIT,
     MENU_ITEM_BINDING,
     MENU_ITEM_CONTROL_SCHEME,
@@ -156,28 +160,43 @@ static const MenuItem gDisplayItems[] = {
          "The most pictures to show a second. Above 30, frames are drawn between the game's own, so that "
          "everything moves smoothly, a frame late. Unlimited turns vsync off.",
          MENU_ITEM_FPS_CAP),
-    YES_NO_ITEM("Show FPS", "Shows how many pictures the window shows a second, in its top left corner.",
+    YES_NO_ITEM("Show FPS",
+                "Shows how many pictures the window shows a second, in its top left corner, and how many times a "
+                "second the display refreshes.",
                 &gSettings.show_fps),
 };
 
 static const char *const gFpsCapLabels[FPS_CAP_COUNT] = {"30", "60", "144", "165", "Match display", "Unlimited"};
 
 static const MenuItem gGraphicsItems[] = {
-    YES_NO_ITEM("True colour", "Keeps colours at 8 bits a channel, undithered, rather than the PS1's 5.",
+    YES_NO_ITEM("Remove dithering",
+                "Keeps colours at 8 bits a channel, without the PS1's fine pattern of dots that stands in for the "
+                "shades its 5 bits can't show.",
                 &gSettings.true_color),
     YES_NO_ITEM("Precise geometry",
                 "Draws polygons where the GTE really put them, without wobbling, with their textures in perspective "
-                "and each model's parts in front of each other as they are.",
+                "and whatever is nearer always in front.",
                 &gSettings.precise_geometry),
-    YES_NO_ITEM("Bilinear filtering",
+    YES_NO_ITEM("Texture filtering",
                 "Smooths the textures of 3D polygons up close, rather than showing the PS1's sharp texels.",
                 &gSettings.bilinear_filtering),
     YES_NO_ITEM("Full-detail models",
                 "Draws everything at its finest model however far away, rather than the coarser ones the game swaps "
                 "in.",
                 &gSettings.full_detail_models),
-    YES_NO_ITEM("Extended draw distance", "Draws the world as far off as the game draws it anywhere, short of the fog.",
-                &gSettings.extended_draw_distance),
+    ITEM("Draw distance",
+         "How far off the ground and everything on it are drawn, short of the ruins' fog: as far as each area "
+         "says, as far as the game draws anywhere, twice that, or as far as the PS1's depth reaches, the whole of "
+         "most areas.",
+         MENU_ITEM_DRAW_DISTANCE),
+    YES_NO_ITEM("Distance haze",
+                "Fades what is far off above ground paler, as the game does. Off keeps its colours, drawn as far off "
+                "as the game draws anywhere. The ruins' darkness stays.",
+                &gSettings.haze),
+    YES_NO_ITEM("Drop shadows",
+                "Gives the crystals and refills enemies leave a round shadow, as Mega Man and the enemies have. The "
+                "game has none under them.",
+                &gSettings.drop_shadows),
 };
 
 static const MenuItem gGameItems[] = {
@@ -185,12 +204,35 @@ static const MenuItem gGameItems[] = {
                 "Loads as fast as the game takes its files in, not at the PS1's disc speed, and fades out faster "
                 "between areas. Voices keep their pace.",
                 &gSettings.fast_loading),
+    YES_NO_ITEM("Skip opening",
+                "Goes from the logos the game starts with straight to the title, without the opening. The opening "
+                "New Game plays still plays.",
+                &gSettings.skip_opening),
     YES_NO_ITEM("Camera collision",
                 "The camera stops at walls, nearer Mega Man. The original game lets it go through them and look in "
                 "from outside the room, where nothing is drawn.",
                 &gSettings.camera_collision),
-    ITEM("Quit", "Ends the game. What was done since it was last saved is lost.", MENU_ITEM_QUIT),
+    ITEM("Crystals last",
+         "How long the refractor crystals enemies leave lie there before they vanish. Past Normal, up to 640 can "
+         "lie about at once, taking none of the room the game's other objects share.",
+         MENU_ITEM_CRYSTALS_LAST),
+    ITEM("Refills last",
+         "How long the life and energy refills enemies leave lie there before they vanish. Longer makes the game "
+         "easier. Past Normal, they share the crystals' room.",
+         MENU_ITEM_REFILLS_LAST),
+    YES_NO_ITEM("Crosshair",
+                "While Mega Man fires, a dot shows where his shots go, unless he is locked on, as the reticle shows "
+                "that.",
+                &gSettings.crosshair),
+    ITEM("Quit", "Goes back to the title screen or ends the game, asking first. What was done since the game "
+                 "was last saved is lost.",
+         MENU_ITEM_QUIT),
 };
+
+static const char *const gDropsLastLabels[DROPS_LAST_COUNT] = {"Normal", "Twice as long", "Three times as long",
+                                                                     "Until you leave"};
+
+static const char *const gDrawDistanceLabels[DRAW_DISTANCE_COUNT] = {"Game's own", "Extended", "Far", "Farthest"};
 
 static const MenuItem gControlsItems[] = {
     ITEM("Control scheme", "The keyboard's bindings, for playing with the mouse or without. A change puts them back as "
@@ -200,8 +242,10 @@ static const MenuItem gControlsItems[] = {
     ITEM("Mouse sensitivity", "How fast moving the mouse turns.", MENU_ITEM_MOUSE_SENSITIVITY),
     ITEM("Stick turn speed", "How fast a controller's right stick turns Mega Man, against the game's own speed.",
          MENU_ITEM_STICK_TURN_SPEED),
+    YES_NO_ITEM("Jump and move dodges", "Jumping while moving sideways hops sideways, the game's own dodge. Off, "
+                "only Dodge left, Dodge right and Strafe do. The mouse never does.", &gSettings.jump_and_move_dodge),
     ITEM("Reset controls", "Puts every binding back as the control scheme and a controller first have them, and "
-         "the mouse's and the stick's settings.",
+         "the mouse's, the stick's and the dodge's settings.",
          MENU_ITEM_RESET_CONTROLS),
     HEADING_ITEM("Everywhere"),
     BINDING_ITEM(CONTROL_MENU),
@@ -218,6 +262,8 @@ static const MenuItem gControlsItems[] = {
     BINDING_ITEM(CONTROL_TURN_RIGHT),
     BINDING_ITEM(CONTROL_STRAFE_LEFT),
     BINDING_ITEM(CONTROL_STRAFE_RIGHT),
+    BINDING_ITEM(CONTROL_DODGE_LEFT),
+    BINDING_ITEM(CONTROL_DODGE_RIGHT),
     BINDING_ITEM(CONTROL_INTERACT),
     BINDING_ITEM(CONTROL_SKATE),
     BINDING_ITEM(CONTROL_JUMP),
@@ -286,6 +332,8 @@ static s32 gShowingTabs = TRUE;
 static s32 gChosen;
 /* The choice of Menu_Pick's list cross picked, or MENU_CANCELLED. */
 static s32 gPicked;
+/* Quit closed the menu, which asks where to before it ends the game. */
+static s32 gQuitPicked;
 /* The first of the page's items shown. */
 static s32 gFirstShown;
 static BindingColumn gColumn;
@@ -371,6 +419,15 @@ static void Menu_Change(const MenuItem *item, s32 step) {
     case MENU_ITEM_FPS_CAP:
         Settings_StepFpsCap(step);
         break;
+    case MENU_ITEM_CRYSTALS_LAST:
+        Settings_StepCrystalsLast(step);
+        break;
+    case MENU_ITEM_REFILLS_LAST:
+        Settings_StepRefillsLast(step);
+        break;
+    case MENU_ITEM_DRAW_DISTANCE:
+        Settings_StepDrawDistance(step);
+        break;
     case MENU_ITEM_BINDING:
         gColumn = (gColumn + COLUMN_COUNT + step) % COLUMN_COUNT;
         break;
@@ -391,7 +448,7 @@ static void Menu_Change(const MenuItem *item, s32 step) {
     }
 }
 
-/* Cross changes a setting as right does, binds a control, on Quit ends the port, or picks a choice. */
+/* Cross changes a setting as right does, binds a control, on Quit closes the menu to ask, or picks a choice. */
 static void Menu_Choose(const MenuItem *item, const InputState *input) {
     switch (item->kind) {
     case MENU_ITEM_CHOICE:
@@ -399,7 +456,9 @@ static void Menu_Choose(const MenuItem *item, const InputState *input) {
         Menu_Close(input);
         break;
     case MENU_ITEM_QUIT:
-        exit(EXIT_SUCCESS);
+        gQuitPicked = TRUE;
+        Menu_Close(input);
+        break;
     case MENU_ITEM_BINDING:
         gListening = TRUE;
         Input_StartListening();
@@ -539,14 +598,37 @@ static void Menu_Run(void) {
     GameClock_Resume();
 }
 
+/*
+ * Runs the menu on a tab until it is closed. Closed by Quit, it asks where
+ * to, and opens again where it was if the player stays.
+ */
+static void Menu_RunTabs(MenuTab tab) {
+    s32 chosen;
+
+    Menu_ShowTab(tab);
+    while (TRUE) {
+        gQuitPicked = FALSE;
+        Menu_Run();
+        if (!gQuitPicked) {
+            return;
+        }
+        tab = gTab;
+        chosen = gChosen;
+        if (Quit_Ask("Goes back to the settings.")) {
+            return;
+        }
+        Menu_ShowTab(tab);
+        gChosen = chosen;
+        Menu_ScrollToChosen();
+    }
+}
+
 void Menu_ShowSettings(void) {
-    Menu_ShowTab(TAB_DISPLAY);
-    Menu_Run();
+    Menu_RunTabs(TAB_DISPLAY);
 }
 
 void Menu_ShowControls(void) {
-    Menu_ShowTab(TAB_CONTROLS);
-    Menu_Run();
+    Menu_RunTabs(TAB_CONTROLS);
 }
 
 void Menu_Update(InputState *input) {
@@ -706,6 +788,15 @@ static void Menu_DescribeValue(const MenuItem *item, char *text, u32 size) {
         break;
     case MENU_ITEM_FPS_CAP:
         snprintf(text, size, "%s", gFpsCapLabels[gSettings.fps_cap]);
+        break;
+    case MENU_ITEM_CRYSTALS_LAST:
+        snprintf(text, size, "%s", gDropsLastLabels[gSettings.crystals_last]);
+        break;
+    case MENU_ITEM_REFILLS_LAST:
+        snprintf(text, size, "%s", gDropsLastLabels[gSettings.refills_last]);
+        break;
+    case MENU_ITEM_DRAW_DISTANCE:
+        snprintf(text, size, "%s", gDrawDistanceLabels[gSettings.draw_distance]);
         break;
     case MENU_ITEM_CONTROL_SCHEME:
         snprintf(text, size, "%s", Controls_SchemeLabel(gSettings.control_scheme));

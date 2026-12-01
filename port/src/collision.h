@@ -20,6 +20,9 @@ s32 Collision_InGame(void);
 /* Whether something would stop the player at a place, as a point. */
 s32 Collision_IsShut(const WorldPosition *place);
 
+/* Whether something would stop a shot of the buster's, as a point, moving from one place to the next. */
+s32 Collision_StopsShot(const WorldPosition *from, const WorldPosition *to);
+
 /* How high the ground is under a place for the player to stand on; y grows downwards. */
 s32 Collision_GroundUnder(const WorldPosition *place);
 

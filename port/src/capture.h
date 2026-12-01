@@ -17,7 +17,9 @@
  * - in development builds only, ram.bin, the PS1's memory, RAM_SIZE bytes
  *   from RAM_ADDRESS (memory.h), and vram.bin, video memory at the PS1's
  *   resolution, VRAM_WIDTH by VRAM_HEIGHT 16-bit pixels, little-endian, row
- *   by row from the top;
+ *   by row from the top, and triangles.txt, the triangles of the frame
+ *   shown, with which corners have exact positions
+ *   (Interpolation_WriteShown);
  * - settings.ini, a copy of the settings file;
  * - version.txt, the port's version.
  * For a few seconds after, a notice in the window says where it went, or

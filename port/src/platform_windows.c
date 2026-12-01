@@ -81,6 +81,15 @@ void Platform_ReserveMemory(u32 address, u32 size) {
     }
 }
 
+void *Platform_AllocateCode(u32 size) {
+    void *code = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+
+    if (code == NULL) {
+        Port_Fatal("can't allocate %u bytes for machine code (error %lu)", size, GetLastError());
+    }
+    return code;
+}
+
 double Platform_Seconds(void) {
     LARGE_INTEGER ticks;
 

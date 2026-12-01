@@ -3,46 +3,45 @@
 #include "platform.h"
 #include "port.h"
 
-/* Dropping an address's top three bits gives its physical address, through any of the three windows. */
-#define PHYSICAL_ADDRESS_MASK 0x1FFFFFFF
-/* The 2 MB of RAM repeats four times over the first 8 MB of physical memory. */
-#define RAM_MIRRORS_END 0x800000
+/* How much of the port's own memory has been taken (see Memory_TakePortMemory). */
+static u32 gPortMemoryTaken;
 
 void Memory_Init(void) {
     Platform_ReserveMemory(RAM_ADDRESS, RAM_SIZE);
     Platform_ReserveMemory(SCRATCHPAD_ADDRESS, SCRATCHPAD_SIZE);
+    Platform_ReserveMemory(PORT_MEMORY_ADDRESS, PORT_MEMORY_SIZE);
 }
 
-s32 Memory_IsRam(uintptr_t address) {
-    return address - RAM_ADDRESS < RAM_SIZE;
+s32 Memory_IsPortMemory(uintptr_t address) {
+    return address - PORT_MEMORY_ADDRESS < PORT_MEMORY_SIZE;
 }
 
-u32 Memory_PhysicalAddress(u32 address) {
-    return address & PHYSICAL_ADDRESS_MASK;
+void *Memory_TakePortMemory(u32 size) {
+    u32 start = gPortMemoryTaken;
+
+    size = (size + sizeof(u32) - 1) & ~(sizeof(u32) - 1);
+    if (size > PORT_MEMORY_SIZE - start) {
+        Port_Fatal("the port's own memory has no room for 0x%X more bytes", size);
+    }
+    gPortMemoryTaken += size;
+    return (void *)(uintptr_t)(PORT_MEMORY_ADDRESS + start);
 }
 
 s32 Memory_Has(u32 address) {
     u32 physical = Memory_PhysicalAddress(address);
 
-    return physical < RAM_MIRRORS_END || physical - SCRATCHPAD_ADDRESS < SCRATCHPAD_SIZE;
+    return physical < RAM_MIRRORS_END || physical - SCRATCHPAD_ADDRESS < SCRATCHPAD_SIZE
+        || physical - PORT_MEMORY_PHYSICAL < PORT_MEMORY_SIZE;
 }
 
-void *Memory_HostAddress(u32 address) {
-    u32 physical = Memory_PhysicalAddress(address);
-
-    if (physical < RAM_MIRRORS_END) {
-        return (void *)(uintptr_t)(RAM_ADDRESS + physical % RAM_SIZE);
-    }
-    if (physical - SCRATCHPAD_ADDRESS < SCRATCHPAD_SIZE) {
-        return (void *)(uintptr_t)physical;
-    }
+void Memory_NotMapped(u32 address) {
     Port_Fatal("address 0x%08X is in no memory the port has", address);
 }
 
 s32 Memory_HasHostAddress(const void *host_address) {
     uintptr_t address = (uintptr_t)host_address;
 
-    return Memory_IsRam(address) || address - SCRATCHPAD_ADDRESS < SCRATCHPAD_SIZE;
+    return Memory_IsRam(address) || address - SCRATCHPAD_ADDRESS < SCRATCHPAD_SIZE || Memory_IsPortMemory(address);
 }
 
 u32 Memory_GameAddress(const void *host_address) {

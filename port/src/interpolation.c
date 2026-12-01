@@ -3,6 +3,10 @@
 #include <math.h>
 #include <string.h>
 
+#ifdef DEVELOPMENT
+#include <SDL3/SDL.h>
+#endif
+
 #include "camera.h"
 #include "corner_match.h"
 #include "exact_camera.h"
@@ -58,10 +62,25 @@
 
 /*
  * The frames kept: one for each of the renderer's picture slots, and the
- * frame shown before the one shown, whose still world is drawn under it
- * while the camera turns fast (Interpolation_DrawBefore).
+ * frame shown before the one shown, whose still world past its edges is
+ * drawn under it while the camera moves (Interpolation_DrawBefore).
  */
 #define FRAMES (RENDERER_PICTURE_SLOTS + 1)
+
+/*
+ * How far inside the frame shown's edge, in pixels, a corner can be and
+ * still count as past it: the game leaves out what is off the screen as
+ * its own camera sees it, in whole pixels, and the frame is drawn from the
+ * exact camera, so a triangle that reaches a pixel inside may be missing.
+ */
+#define EDGE_SLACK 1.0f
+
+/* The edges of the frame shown, as bits. */
+#define EDGE_LEFT (1 << 0)
+#define EDGE_RIGHT (1 << 1)
+#define EDGE_TOP (1 << 2)
+#define EDGE_BOTTOM (1 << 3)
+#define EDGES (EDGE_LEFT | EDGE_RIGHT | EDGE_TOP | EDGE_BOTTOM)
 
 /*
  * How far a corner can move in a frame, in the camera's units, and still
@@ -96,6 +115,21 @@ typedef enum TexelChange {
  * scrolling texture is drawn with one step.
  */
 #define TEXTURE_STEPS_MOST 64
+
+/*
+ * Where a frame reads texels from is kept by cells of video memory this
+ * many pixels across and down: a 4-bit texture page's width, and a
+ * sixteenth of a page's height. A guess at small enough: on the bench's
+ * tours, the palettes the game loads every frame, in the rows below each
+ * display buffer, spoiled no frame.
+ */
+#define TEXEL_CELL_WIDTH 64
+#define TEXEL_CELL_HEIGHT 16
+#define TEXEL_CELL_COLUMNS (VRAM_WIDTH / TEXEL_CELL_WIDTH)
+#define TEXEL_CELL_ROWS (VRAM_HEIGHT / TEXEL_CELL_HEIGHT)
+
+/* A texture page's texels across and down. */
+#define TEXTURE_PAGE_TEXELS 256
 
 /* One of the renderer's calls, as the GPU made it. */
 typedef struct Operation {
@@ -161,6 +195,8 @@ typedef struct Frame {
     s32 follows_player;     /* the game's camera followed Mega Man */
     VECTOR followed;        /* what it looked at */
     s32 dissolves;          /* it draws the picture the frame before left again (Interpolation_NoteDissolving) */
+    /* the cells of video memory it reads texels from, a row of cells to each, a bit to each cell across */
+    u16 texel_cells[TEXEL_CELL_ROWS];
     u32 count;
     Operation operations[OPERATIONS_MOST];
 } Frame;
@@ -194,6 +230,12 @@ static s32 gShownMoves;      /* whether a corner of it can move, so that drawing
 static double gShownSeconds; /* when it started to be shown */
 /* How long the frame before it was shown, which it takes to show too; 0 to show it as it is. */
 static double gShownLength;
+/*
+ * The triangles of the frame before that the frame shown lacks past its
+ * edges, as indices into its operations (Interpolation_FindPastEdges).
+ */
+static u32 gPastEdges[OPERATIONS_MOST];
+static u32 gPastEdgeCount;
 static const Camera *gGameCamera;
 static TextureStart gTextureStarts[TEXTURE_STARTS_KEPT];
 static u32 gTextureStartCount;
@@ -292,12 +334,48 @@ static s32 Interpolation_Inside(const Frame *frame, s32 x, s32 y, s32 width, s32
         && y + height <= frame->y + frame->height;
 }
 
-/* Something went into video memory that a frame drawn again over it couldn't have. */
+/*
+ * The cells across that video memory from `left` to `right`, inclusive, is
+ * in, as the bits of a row of them: past the right edge, round from the
+ * left, as the GPU reads it.
+ */
+static u16 Interpolation_CellColumns(s32 left, s32 right) {
+    u16 columns = 0;
+    s32 column;
+
+    for (column = left / TEXEL_CELL_WIDTH;
+         column <= right / TEXEL_CELL_WIDTH && column - left / TEXEL_CELL_WIDTH < TEXEL_CELL_COLUMNS; column++) {
+        columns |= 1 << (column % TEXEL_CELL_COLUMNS);
+    }
+    return columns;
+}
+
+/* Whether a frame reads texels from anywhere in a rectangle of video memory. */
+static s32 Interpolation_ReadsTexelsIn(const Frame *frame, s32 x, s32 y, s32 width, s32 height) {
+    u16 columns = Interpolation_CellColumns(x, x + width - 1);
+    s32 row;
+
+    for (row = y / TEXEL_CELL_HEIGHT; row <= (y + height - 1) / TEXEL_CELL_HEIGHT && row < TEXEL_CELL_ROWS; row++) {
+        if (frame->texel_cells[row] & columns) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/*
+ * Something went into video memory that a frame drawn again over it
+ * couldn't have, or where a frame reads texels from, which drawing it again
+ * would read changed: as the pause screen starts, the game copies the frame
+ * over textures, to draw it dimmed behind the pause, and as it ends it
+ * loads the textures back over the copy.
+ */
 static void Interpolation_Spoil(s32 x, s32 y, s32 width, s32 height) {
     u32 i;
 
     for (i = 0; i < FRAMES; i++) {
-        if (Interpolation_Overlap(&gFrames[i], x, y, width, height)) {
+        if (Interpolation_Overlap(&gFrames[i], x, y, width, height)
+            || Interpolation_ReadsTexelsIn(&gFrames[i], x, y, width, height)) {
             gFrames[i].drawable = FALSE;
         }
     }
@@ -374,6 +452,7 @@ static Frame *Interpolation_StartFrame(s32 x, s32 y, s32 width, s32 height) {
     frame->follows_player = gGameCamera->mode == CAMERA_FOLLOW;
     frame->followed = gGameCamera->target;
     frame->dissolves = FALSE;
+    memset(frame->texel_cells, 0, sizeof(frame->texel_cells));
     frame->count = 0;
     Interpolation_Renderer()->keep_picture_start(slot, x, y, width, height);
     return frame;
@@ -450,6 +529,97 @@ static s32 Interpolation_TexelReach(const Operation *operation, u32 axis) {
     return most - Interpolation_LeastTexel(operation, axis);
 }
 
+/* The texels a triangle's corners reach, in its texture page. */
+static GpuBounds Interpolation_TriangleTexels(const Operation *operation) {
+    GpuBounds texels;
+
+    texels.left = Interpolation_LeastTexel(operation, 0);
+    texels.right = texels.left + Interpolation_TexelReach(operation, 0);
+    texels.top = Interpolation_LeastTexel(operation, 1);
+    texels.bottom = texels.top + Interpolation_TexelReach(operation, 1);
+    return texels;
+}
+
+/* The texels a rectangle reads, in its texture page, from its corner's on. */
+static GpuBounds Interpolation_RectangleTexels(const GpuVertex *corner, s32 width, s32 height) {
+    GpuBounds texels;
+
+    texels.left = corner->u;
+    texels.top = corner->v;
+    texels.right = corner->u + width - 1;
+    texels.bottom = corner->v + height - 1;
+    return texels;
+}
+
+/* The frame whose operations an operation kept is among. */
+static Frame *Interpolation_FrameOf(const Operation *operation) {
+    u32 i;
+
+    for (i = 0; i < FRAMES; i++) {
+        if (operation >= gFrames[i].operations && operation < gFrames[i].operations + OPERATIONS_MOST) {
+            return &gFrames[i];
+        }
+    }
+    return NULL;
+}
+
+/* How many texels a pixel of video memory holds at a texture depth. */
+static s32 Interpolation_TexelsPerPixel(u32 depth) {
+    switch (depth) {
+    case DEPTH_4_BIT:
+        return 4;
+    case DEPTH_8_BIT:
+        return 2;
+    default:
+        return 1;
+    }
+}
+
+/*
+ * The video memory, inclusive, that a primitive reads texels from, from
+ * those it reaches in its texture page; with a texture window, which
+ * repeats a part of the page, from anywhere in the page.
+ */
+static GpuBounds Interpolation_TexelArea(const GpuStyle *style, GpuBounds texels) {
+    s32 per_pixel = Interpolation_TexelsPerPixel(style->texture_depth);
+    GpuBounds area;
+
+    if (style->window_mask_x != 0 || style->window_mask_y != 0) {
+        texels.left = 0;
+        texels.top = 0;
+        texels.right = TEXTURE_PAGE_TEXELS - 1;
+        texels.bottom = TEXTURE_PAGE_TEXELS - 1;
+    }
+    area.left = style->page_x + texels.left / per_pixel;
+    area.top = style->page_y + texels.top;
+    area.right = style->page_x + texels.right / per_pixel;
+    area.bottom = style->page_y + texels.bottom;
+    return area;
+}
+
+/*
+ * Keeps where in video memory a primitive kept reads texels from, if it is
+ * textured: its frame can't be drawn again once something else goes there
+ * (Interpolation_Spoil). Its palette isn't kept: the game loads some every
+ * frame, such as Mega Man's at (0, 240), which would spoil every frame.
+ */
+static void Interpolation_KeepTexelArea(const Operation *operation, GpuBounds texels) {
+    Frame *frame;
+    GpuBounds area;
+    u16 columns;
+    s32 row;
+
+    if (!operation->style.textured) {
+        return;
+    }
+    frame = Interpolation_FrameOf(operation);
+    area = Interpolation_TexelArea(&operation->style, texels);
+    columns = Interpolation_CellColumns(area.left, area.right);
+    for (row = area.top / TEXEL_CELL_HEIGHT; row <= area.bottom / TEXEL_CELL_HEIGHT && row < TEXEL_CELL_ROWS; row++) {
+        frame->texel_cells[row] |= columns;
+    }
+}
+
 /* Keeps how a triangle's texels moved since the frame before, from its corners' texels then (see TexelChange). */
 static void Interpolation_KeepTexels(Operation *operation, const TexelsBefore *texels_before) {
     u32 corner;
@@ -493,6 +663,7 @@ void Interpolation_KeepTriangle(const GpuVertex *v0, const GpuVertex *v1, const 
         operation->color_before = *color_before;
     }
     Interpolation_KeepTexels(operation, texels_before);
+    Interpolation_KeepTexelArea(operation, Interpolation_TriangleTexels(operation));
 }
 
 void Interpolation_KeepRectangle(const GpuVertex *corner, s32 width, s32 height, const GpuStyle *style,
@@ -513,6 +684,7 @@ void Interpolation_KeepRectangle(const GpuVertex *corner, s32 width, s32 height,
     if (motion != NULL) {
         operation->motions[0] = *motion;
     }
+    Interpolation_KeepTexelArea(operation, Interpolation_RectangleTexels(corner, width, height));
 }
 
 void Interpolation_KeepLine(const GpuVertex *from, const GpuVertex *to, const CornerMotion motions[2],
@@ -867,37 +1039,6 @@ static CameraMove Interpolation_CameraMove(const Frame *from, const Frame *to) {
     return move;
 }
 
-/*
- * A frame drawn into the buffer displayed now is shown from now on; the
- * one shown before, if it was shown no longer than a frame takes, is the
- * frame before. While the game draws nothing new into the buffer
- * displayed, its frame goes on being shown.
- */
-void Interpolation_ShowDisplay(const GpuDisplay *display, double seconds) {
-    Frame *frame = Interpolation_Recording(display->x, display->y, display->width, display->height);
-
-    if (frame == NULL) {
-        if (gShown != NULL && ((u32)gShown->x != display->x || (u32)gShown->y != display->y)) {
-            gShown = NULL;
-            gBefore = NULL;
-        }
-        return;
-    }
-    frame->recording = FALSE;
-    Interpolation_DropOlder(frame);
-    gShownLength = 0;
-    gBefore = NULL;
-    if (gShown != NULL && seconds - gShownSeconds <= LONGEST_FRAME) {
-        gShownLength = seconds - gShownSeconds;
-        gBefore = gShown;
-    }
-    frame->camera_move = Interpolation_CameraMove(gBefore, frame);
-    Interpolation_SettleTexelsRound(frame);
-    gShown = frame;
-    gShownMoves = Interpolation_Moves(frame);
-    gShownSeconds = seconds;
-}
-
 /* How far what the game's camera looks at moved from one frame to the next. */
 static double Interpolation_FollowedStep(const Frame *from, const Frame *to) {
     double followed_from[3] = {from->followed.vx, from->followed.vy, from->followed.vz};
@@ -1069,13 +1210,16 @@ static void Interpolation_Move(GpuVertex *vertex, const float whole[3], const fl
 
 /*
  * A corner placed on the screen is given an exact position, its pixel's,
- * at the same depth as its triangle's others, so that it moves a fraction
- * of a pixel at a time, drawn flat.
+ * unless it has one about the point it was placed about (gpu.c), at the
+ * same depth as its triangle's others, so that it moves a fraction of a
+ * pixel at a time, drawn flat.
  */
 static void Interpolation_PlaceOnScreen(GpuVertex *vertex) {
-    vertex->precise = TRUE;
-    vertex->precise_x = vertex->x;
-    vertex->precise_y = vertex->y;
+    if (!vertex->precise) {
+        vertex->precise = TRUE;
+        vertex->precise_x = vertex->x;
+        vertex->precise_y = vertex->y;
+    }
     vertex->depth = 1.0f;
 }
 
@@ -1301,12 +1445,23 @@ static void Interpolation_DrawLine(const Renderer *renderer, const Operation *op
     }
 }
 
-/* A corner of the frame before that stood still in the world since the frame before it. */
-static s32 Interpolation_StoodStill(const CornerMotion *motion) {
+/*
+ * Whether a corner of a triangle of the frame before stands still in the
+ * world: the ground's, which never moves, even where the frame before it
+ * didn't have it yet, as at the edge of a view the camera moves into; or
+ * any other that stood still since that frame.
+ */
+static s32 Interpolation_StandsStill(const Operation *operation, const CornerMotion *motion) {
     double before[3];
     double now[3];
 
-    if (!motion->known || motion->flat || !motion->from_exact_camera || !motion->seen_before) {
+    if (!motion->known || motion->flat || !motion->from_exact_camera) {
+        return FALSE;
+    }
+    if (operation->style.of_ground) {
+        return TRUE;
+    }
+    if (!motion->seen_before) {
         return FALSE;
     }
     Interpolation_Widen(motion->before.world, before);
@@ -1334,49 +1489,143 @@ static void Interpolation_ToShown(GpuVertex *vertex) {
 }
 
 /*
- * A triangle of the frame before, as the frame shown's picture has it, its
- * corners where `moment` sees them: FALSE if a corner didn't stand still,
- * or is too near the camera to move.
+ * A corner of a triangle of the frame before, as the frame shown's picture
+ * has it, where `moment` sees it: FALSE if it doesn't stand still, or is
+ * too near the camera to move.
  */
-static s32 Interpolation_MoveBefore(const Operation *operation, const Moment *moment, GpuVertex moved[3]) {
+static s32 Interpolation_MoveCornerBefore(const Operation *operation, u32 corner, const Moment *moment,
+                                          GpuVertex *moved) {
     float offset[3];
+
+    if (!Interpolation_StandsStill(operation, &operation->motions[corner])
+        || !Interpolation_Offset(&operation->motions[corner], moment, offset)) {
+        return FALSE;
+    }
+    *moved = operation->vertices[corner];
+    Interpolation_ToShown(moved);
+    Interpolation_Move(moved, offset, offset);
+    return TRUE;
+}
+
+/* A triangle of the frame before, its corners where `moment` sees them: FALSE if one can't be moved there. */
+static s32 Interpolation_MoveBefore(const Operation *operation, const Moment *moment, GpuVertex moved[3]) {
     u32 corner;
 
     for (corner = 0; corner < 3; corner++) {
-        if (!Interpolation_StoodStill(&operation->motions[corner])
-            || !Interpolation_Offset(&operation->motions[corner], moment, offset)) {
+        if (!Interpolation_MoveCornerBefore(operation, corner, moment, &moved[corner])) {
             return FALSE;
         }
-        moved[corner] = operation->vertices[corner];
-        Interpolation_ToShown(&moved[corner]);
-        Interpolation_Move(&moved[corner], offset, offset);
     }
     return TRUE;
 }
 
-/* Whether the three corners of a triangle are inside the frame shown. */
-static s32 Interpolation_InsideShown(const GpuVertex moved[3]) {
-    u32 corner;
+/* The edges of the frame shown that a corner lies past, or no further inside than EDGE_SLACK. */
+static u32 Interpolation_EdgesPast(const GpuVertex *corner) {
+    u32 edges = 0;
 
-    for (corner = 0; corner < 3; corner++) {
-        if (moved[corner].x < gShown->x || moved[corner].x >= gShown->x + gShown->width || moved[corner].y < gShown->y
-            || moved[corner].y >= gShown->y + gShown->height) {
-            return FALSE;
-        }
+    if (corner->precise_x < gShown->x + EDGE_SLACK) {
+        edges |= EDGE_LEFT;
     }
-    return TRUE;
+    if (corner->precise_x > gShown->x + gShown->width - EDGE_SLACK) {
+        edges |= EDGE_RIGHT;
+    }
+    if (corner->precise_y < gShown->y + EDGE_SLACK) {
+        edges |= EDGE_TOP;
+    }
+    if (corner->precise_y > gShown->y + gShown->height - EDGE_SLACK) {
+        edges |= EDGE_BOTTOM;
+    }
+    return edges;
 }
 
 /*
- * Whether the frame before's world is drawn under the frame shown's: the
- * camera turned from one to the other further than the ground is drawn
- * wider than the view, so a frame drawn from where the camera was shows
- * some of what only the frame before drew.
+ * Whether a triangle of the frame before is one the frame shown lacks past
+ * its edges: it isn't translucent, and its corners stand still in the
+ * world and lie past the same edge of the frame shown, seen from its
+ * camera, as what the game leaves out does.
  */
-static s32 Interpolation_DrawsBefore(const Moment *moment) {
-    return moment->exact_camera_moves && gBefore->width == gShown->width && gBefore->height == gShown->height
-        && Interpolation_Turn(Interpolation_Quaternion(gBefore->exact_camera.rotation),
-                              Interpolation_Quaternion(gShown->exact_camera.rotation)) > GROUND_MARGIN;
+static s32 Interpolation_PastAnEdge(const Operation *operation, const Moment *shown) {
+    u32 edges = EDGES;
+    GpuVertex moved;
+    u32 corner;
+
+    if (operation->kind != OPERATION_TRIANGLE || operation->style.semi_transparent) {
+        return FALSE;
+    }
+    for (corner = 0; corner < 3 && edges != 0; corner++) {
+        if (!Interpolation_MoveCornerBefore(operation, corner, shown, &moved)) {
+            return FALSE;
+        }
+        edges &= Interpolation_EdgesPast(&moved);
+    }
+    return edges != 0;
+}
+
+/*
+ * Whether pictures drawn between the frame before and the frame shown can
+ * see, past the frame shown's edges, what only the frame before has: the
+ * exact camera moved from one to the other, without cutting, and both are
+ * the same size.
+ */
+static s32 Interpolation_SeesPastEdges(void) {
+    return gBefore != NULL && gBefore->has_exact_camera && gShown->has_exact_camera
+        && gBefore->width == gShown->width && gBefore->height == gShown->height
+        && (gShown->camera_move.step > 0 || gShown->camera_move.turn > 0) && !Interpolation_CameraCut();
+}
+
+/*
+ * Finds the triangles of the frame before that the frame shown lacks past
+ * its edges. The game leaves out whatever its camera sees wholly off the
+ * screen, so a picture drawn from where the camera was on the way, as it
+ * moves or turns, would show nothing past the edge it moved away from:
+ * black, underground.
+ */
+static void Interpolation_FindPastEdges(void) {
+    Moment shown;
+    u32 i;
+
+    gPastEdgeCount = 0;
+    if (!Interpolation_SeesPastEdges()) {
+        return;
+    }
+    shown = Interpolation_SeenFrom(&gShown->exact_camera);
+    for (i = 0; i < gBefore->count; i++) {
+        if (Interpolation_PastAnEdge(&gBefore->operations[i], &shown)) {
+            gPastEdges[gPastEdgeCount++] = i;
+        }
+    }
+}
+
+/*
+ * A frame drawn into the buffer displayed now is shown from now on; the
+ * one shown before, if it was shown no longer than a frame takes, is the
+ * frame before. While the game draws nothing new into the buffer
+ * displayed, its frame goes on being shown.
+ */
+void Interpolation_ShowDisplay(const GpuDisplay *display, double seconds) {
+    Frame *frame = Interpolation_Recording(display->x, display->y, display->width, display->height);
+
+    if (frame == NULL) {
+        if (gShown != NULL && ((u32)gShown->x != display->x || (u32)gShown->y != display->y)) {
+            gShown = NULL;
+            gBefore = NULL;
+        }
+        return;
+    }
+    frame->recording = FALSE;
+    Interpolation_DropOlder(frame);
+    gShownLength = 0;
+    gBefore = NULL;
+    if (gShown != NULL && seconds - gShownSeconds <= LONGEST_FRAME) {
+        gShownLength = seconds - gShownSeconds;
+        gBefore = gShown;
+    }
+    frame->camera_move = Interpolation_CameraMove(gBefore, frame);
+    Interpolation_SettleTexelsRound(frame);
+    gShown = frame;
+    gShownMoves = Interpolation_Moves(frame);
+    gShownSeconds = seconds;
+    Interpolation_FindPastEdges();
 }
 
 /* Whether an operation draws the world: a triangle with a corner in the world. */
@@ -1393,29 +1642,28 @@ static s32 Interpolation_InWorld(const Operation *operation) {
 }
 
 /*
- * Draws the triangles of the frame before that stood still in the world
- * and reach past the frame shown's edges, where the camera sees them at the
- * moment, but for translucent ones, which would show where the frame shown
- * draws its own over them. The frame shown's world is drawn over them, so
- * they show only where it has none, such as the ground and the buildings
- * it turned away from.
+ * Draws the triangles of the frame before that the frame shown lacks past
+ * its edges, where the camera sees them at the moment, as things of the
+ * world: the frame shown's world, its ground included, is drawn over them
+ * only where it is nearer, so they show where it has nothing, such as the
+ * ground and the buildings the camera moved away from. Drawn as ground,
+ * the frame shown's ground would cover them in the game's order, however
+ * far behind them it is.
  */
 static void Interpolation_DrawBefore(const Renderer *renderer, const Moment *moment) {
-    Moment shown = Interpolation_SeenFrom(&moment->exact_now);
     Moment then = Interpolation_SeenFrom(&moment->exact_then);
     GpuVertex moved[3];
     GpuStyle style;
     u32 i;
 
-    for (i = 0; i < gBefore->count; i++) {
-        const Operation *operation = &gBefore->operations[i];
+    for (i = 0; i < gPastEdgeCount; i++) {
+        const Operation *operation = &gBefore->operations[gPastEdges[i]];
 
-        if (operation->kind != OPERATION_TRIANGLE || operation->style.semi_transparent
-            || !Interpolation_MoveBefore(operation, &shown, moved) || Interpolation_InsideShown(moved)
-            || !Interpolation_MoveBefore(operation, &then, moved)) {
+        if (!Interpolation_MoveBefore(operation, &then, moved)) {
             continue;
         }
         style = operation->style;
+        style.of_ground = FALSE;
         style.area_left += gShown->x - gBefore->x;
         style.area_right += gShown->x - gBefore->x;
         style.area_top += gShown->y - gBefore->y;
@@ -1430,7 +1678,7 @@ static void Interpolation_DrawBefore(const Renderer *renderer, const Moment *mom
  * started from that much of the way to its own.
  */
 static void Interpolation_Draw(const Renderer *renderer, const Moment *moment) {
-    s32 before_drawn = !Interpolation_DrawsBefore(moment);
+    s32 before_drawn = gPastEdgeCount == 0;
     GpuVertex moved[3];
     GpuVertex corner;
     GpuStyle style;
@@ -1484,3 +1732,52 @@ s32 Interpolation_Picture(double seconds, GpuFrame *picture) {
     *picture = renderer->finish_picture();
     return TRUE;
 }
+
+#ifdef DEVELOPMENT
+/* Writes a corner of a triangle: its pixel, its exact position and depth if it has one, its colour and texel. */
+static void Interpolation_WriteCorner(SDL_IOStream *file, const GpuVertex *corner) {
+    SDL_IOprintf(file, " | %d %d", corner->x, corner->y);
+    if (corner->precise) {
+        SDL_IOprintf(file, " exact %.3f %.3f depth %.1f", corner->precise_x, corner->precise_y, corner->depth);
+    }
+    SDL_IOprintf(file, " rgb %02X%02X%02X uv %d %d%s", corner->r, corner->g, corner->b, corner->u, corner->v,
+                 corner->projected ? " projected" : "");
+}
+
+/* Writes how a triangle is drawn: textured from which page and CLUT, and blended how. */
+static void Interpolation_WriteStyle(SDL_IOStream *file, const GpuStyle *style) {
+    if (style->textured) {
+        SDL_IOprintf(file, " page %u,%u clut %u,%u", style->page_x, style->page_y, style->clut_x, style->clut_y);
+    }
+    if (style->semi_transparent) {
+        SDL_IOprintf(file, " blend %u", style->semi_mode);
+    }
+    if (style->of_ground) {
+        SDL_IOprintf(file, " ground");
+    }
+}
+
+s32 Interpolation_WriteShown(const char *path) {
+    SDL_IOStream *file = SDL_IOFromFile(path, "w");
+    u32 i;
+    u32 corner;
+
+    if (file == NULL) {
+        return FALSE;
+    }
+    for (i = 0; gShown != NULL && i < gShown->count; i++) {
+        const Operation *operation = &gShown->operations[i];
+
+        if (operation->kind != OPERATION_TRIANGLE) {
+            continue;
+        }
+        SDL_IOprintf(file, "%u", i);
+        Interpolation_WriteStyle(file, &operation->style);
+        for (corner = 0; corner < 3; corner++) {
+            Interpolation_WriteCorner(file, &operation->vertices[corner]);
+        }
+        SDL_IOprintf(file, "\n");
+    }
+    return SDL_CloseIO(file);
+}
+#endif

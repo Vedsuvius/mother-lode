@@ -91,6 +91,8 @@ static const u32 gColorFlags[3] = {1u << 21, 1u << 20, 1u << 19};
  * near (Gte_DepthBeyond), as dividing by its depth would lose it.
  */
 #define LEAST_DEPTH (1.0 / 16)
+/* The most MAC0 holds either way without overflowing, which NCLIP's area is kept to (Gte_DrawnArea). */
+#define MAC0_MOST 0x7FFFFFFF
 /* MAC1-3 hold 44 bits inside the GTE. */
 #define MAC_BITS 44
 
@@ -110,9 +112,8 @@ static GteProjectionWatch gProjectionWatch;
 static double gHorizontalScale = 1.0;
 /* Whether polygons are drawn at their exact positions (see Gte_SetPreciseGeometry). */
 static s32 gPreciseGeometry;
-/* The model whose corners are being projected (see Gte_StartModel), or 0, and the last model numbered. */
-static u32 gModel;
-static u32 gLastModel;
+/* Whether depth cueing moves colours toward the far colour (see Gte_SetFog). */
+static s32 gFog = TRUE;
 
 /* The table the GTE's division starts from, as psx-spx gives the formula for it. */
 #define UNR_TABLE_SIZE 0x101
@@ -421,7 +422,6 @@ static PreciseVertex Gte_ExactProjection(u32 index, const s32 vector[3], const s
         vertex.source[i] = vector[i];
     }
     vertex.source_address = gVertexAddresses[index];
-    vertex.model = gModel;
     vertex.exact = Gte_Ir(1) == Gte_Mac(1) && Gte_Ir(2) == Gte_Mac(2)
                 && (s64)gData[GTE_DATA_SZ3] == sums[2] >> FRACTION_BITS && h < gData[GTE_DATA_SZ3] * 2
                 && Gte_ProjectExactly(view, &vertex.point);
@@ -503,12 +503,13 @@ static s32 Gte_ScreenY(u32 index) {
 /*
  * Where precise geometry draws the screen position in SXY0-2 `index`: from
  * the exact camera if there is one for it, as the world is drawn, else from
- * the game's camera; NULL if the GTE kept no exact position of it.
+ * the game's camera; NULL if the GTE kept no position of it, exact or
+ * beyond its limits.
  */
 static const ScreenPoint *Gte_DrawnPoint(u32 index) {
     const PreciseVertex *precise = Precision_For(&gPreciseScreen[index], gData[GTE_DATA_SXY0 + index]);
 
-    if (precise == NULL || !precise->exact) {
+    if (precise == NULL || !(precise->exact || precise->beyond)) {
         return NULL;
     }
     return precise->has_exact_camera_point ? &precise->exact_camera_point : &precise->point;
@@ -516,11 +517,16 @@ static const ScreenPoint *Gte_DrawnPoint(u32 index) {
 
 /*
  * Twice the signed area of the triangle precise geometry draws at SXY0-2,
- * as NCLIP gives it, rounded away from zero so that it keeps its sign;
- * FALSE if a corner has no exact position.
+ * as NCLIP gives it: which way it faces. A corner behind the camera is
+ * projected through it, to the other side of the screen, which turns the
+ * triangle over there, so the sign is turned back for each such corner.
+ * Rounded away from zero, so that it keeps its sign, and kept to what MAC0
+ * holds: a corner beyond the GTE's limits can be far off the screen. FALSE
+ * if a corner has no position kept.
  */
 static s32 Gte_DrawnArea(s64 *area) {
     const ScreenPoint *corners[3];
+    s32 behind_camera = 0;
     double exact_area;
     u32 i;
 
@@ -529,11 +535,18 @@ static s32 Gte_DrawnArea(s64 *area) {
         if (corners[i] == NULL) {
             return FALSE;
         }
+        if (corners[i]->depth < 0) {
+            behind_camera++;
+        }
     }
     exact_area = (double)corners[0]->x * corners[1]->y + (double)corners[1]->x * corners[2]->y
                + (double)corners[2]->x * corners[0]->y - (double)corners[0]->x * corners[2]->y
                - (double)corners[1]->x * corners[0]->y - (double)corners[2]->x * corners[1]->y;
-    *area = (s64)(exact_area > 0 ? ceil(exact_area) : floor(exact_area));
+    if (behind_camera % 2 == 1) {
+        exact_area = -exact_area;
+    }
+    exact_area = exact_area > 0 ? ceil(exact_area) : floor(exact_area);
+    *area = (s64)MAX(MIN(exact_area, MAC0_MOST), -MAC0_MOST);
     return TRUE;
 }
 
@@ -626,10 +639,14 @@ static void Gte_ShiftMac(s32 shift) {
     }
 }
 
-/* Depth cueing: moves MAC1-3 toward the far colour by IR0 (of 4096), then shifts them. */
+/*
+ * Depth cueing: moves MAC1-3 toward the far colour by IR0 (of 4096), then
+ * shifts them. Without fog, by none, as if IR0 were 0.
+ */
 static void Gte_InterpolateToFarColor(s32 shift) {
     s32 far[3];
     s32 macs[3];
+    s32 amount = gFog ? Gte_Ir(0) : 0;
     u32 i;
 
     Gte_ControlVector(GTE_CONTROL_FAR_COLOR, far);
@@ -638,7 +655,7 @@ static void Gte_InterpolateToFarColor(s32 shift) {
         Gte_SetIr(i, Gte_Sum44(i, ((s64)far[i - 1] << FRACTION_BITS) - macs[i - 1]) >> shift, FALSE);
     }
     for (i = 1; i <= 3; i++) {
-        Gte_SetMac(i, Gte_Sum44(i, (s64)Gte_Ir(i) * Gte_Ir(0) + macs[i - 1]), shift);
+        Gte_SetMac(i, Gte_Sum44(i, (s64)Gte_Ir(i) * amount + macs[i - 1]), shift);
     }
 }
 
@@ -860,17 +877,12 @@ void Gte_SetPreciseGeometry(s32 precise_geometry) {
     gPreciseGeometry = precise_geometry;
 }
 
+void Gte_SetFog(s32 fog) {
+    gFog = fog;
+}
+
 void Gte_WatchProjections(GteProjectionWatch watch) {
     gProjectionWatch = watch;
-}
-
-void Gte_StartModel(void) {
-    gLastModel++;
-    gModel = gLastModel;
-}
-
-void Gte_EndModel(void) {
-    gModel = 0;
 }
 
 void Gte_Execute(u32 command) {
@@ -879,6 +891,15 @@ void Gte_Execute(u32 command) {
     if (gControl[GTE_CONTROL_FLAG] & FLAG_ERRORS) {
         gControl[GTE_CONTROL_FLAG] |= FLAG_ANY_ERROR;
     }
+}
+
+const PreciseVertex *Gte_ProjectVertex(const SVECTOR *vertex) {
+    const u32 *words = (const u32 *)vertex;
+
+    Gte_LoadData(GTE_DATA_VXY0, &words[0]);
+    Gte_LoadData(GTE_DATA_VZ0, &words[1]);
+    Gte_Execute(GTE_RTPS);
+    return Gte_PreciseData(GTE_DATA_SXY2);
 }
 
 /* How many of a word's leading bits are the same as its top one. */

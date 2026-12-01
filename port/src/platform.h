@@ -18,6 +18,13 @@ void Platform_Init(void);
 /* Reserves zeroed, readable and writable but not executable memory at a fixed address. */
 void Platform_ReserveMemory(u32 address, u32 size);
 
+/*
+ * Allocates memory that can be written and run, anywhere, for the machine
+ * code the recompiler writes. x86-64 sees code written there before it runs
+ * it with no cache to flush.
+ */
+void *Platform_AllocateCode(u32 size);
+
 /* Seconds since some fixed point in the past, from a clock that only goes forward. */
 double Platform_Seconds(void);
 

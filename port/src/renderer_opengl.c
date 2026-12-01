@@ -5,10 +5,10 @@
  * resolution, each drawn as a square of the scale's size.
  *
  * Primitives are gathered into batches, each drawn with one call, or two
- * for a model's faces (see OpenGl_DrawModelBatch). A texture can't be read
- * while it is drawn into, so textured primitives read a copy of video
- * memory instead, brought up to date whenever one is about to read a part
- * drawn into since.
+ * for the world's (see OpenGl_DrawGroundBatch and OpenGl_DrawThingBatch).
+ * A texture can't be read while it is drawn into, so textured primitives
+ * read a copy of video memory instead, brought up to date whenever one is
+ * about to read a part drawn into since.
  *
  * Primitives and fills can also be drawn into a picture of a rectangle of
  * video memory, apart from it, to show a frame between the game's
@@ -96,13 +96,36 @@
 #define FULL_OPACITY 1.0f
 
 /*
- * The stencil value of a pixel last drawn by anything but a model's face
- * (see OpenGl_DrawModelBatch); models take the values from 1 to
- * STENCIL_MODELS in turn, as they are numbered.
+ * A pixel's stencil value says what drew it last: anything flat, drawn in
+ * the game's order; one of the world's things (see OpenGl_DrawThingBatch);
+ * or the world's ground (see OpenGl_DrawGroundBatch). A thing's is greater
+ * than a flat pixel's, and the ground's than a thing's.
  */
-#define NO_MODEL 0
-#define STENCIL_MODELS 255
+#define STENCIL_FLAT 0
+#define STENCIL_THING 1
+#define STENCIL_GROUND 2
 #define STENCIL_MASK 0xFF
+
+/*
+ * How much nearer the camera, as a part of its distance, what lies on a
+ * surface writes its depth (see OpenGl_DrawOnSurfaceBatch): enough that the
+ * surface, drawn again after it at the same place, stays behind it, and
+ * little enough that what stands on the surface, as feet do, still shows in
+ * front of it. A guess, judged by eye.
+ */
+#define ON_SURFACE_PULL (1.0f / 256)
+
+/*
+ * How much farther than the nearest of the ground at a pixel, as a part of
+ * its distance, a piece of the ground can be and still be drawn there in
+ * the game's order (see OpenGl_DrawGroundBatch). It has to cover pieces
+ * that meet along an edge and overlap there by a sliver, the same surface
+ * give or take float noise, or a corner the game worked out from whole
+ * numbers that is only nearly on its neighbour's edge. A guess: with every
+ * corner's distance nudged by a millionth each picture, seams that flicker
+ * by depth alone hold still with this.
+ */
+#define GROUND_TIE (1.0f / 256)
 
 /*
  * SZ, the GTE's depth, has 16 bits. A face's depth buffer value is the
@@ -202,15 +225,34 @@ typedef struct VramRect {
 } VramRect;
 
 /*
+ * How a primitive is placed among the others: flat, in the game's order,
+ * as the PS1 draws everything; or as part of the world, the triangles the
+ * GTE projected whose corners' exact positions are known, drawn in
+ * perspective. The world is its ground, the area's cells and tiles, in the
+ * game's order among themselves (see OpenGl_DrawGroundBatch); its things,
+ * such as characters, objects and drops, hiding and hidden by the rest of
+ * the world by depth (see OpenGl_DrawThingBatch); and what lies on a
+ * surface of the world, as a shadow on the ground does, in the game's order
+ * but not covered by the surface drawn after it (see
+ * OpenGl_DrawOnSurfaceBatch).
+ */
+typedef enum Placement {
+    PLACED_FLAT,
+    PLACED_GROUND,
+    PLACED_THING,
+    PLACED_ON_SURFACE,
+} Placement;
+
+/*
  * What a batch's primitives share: how they are blended, which texels they
- * draw, their drawing area, and the model they are faces of.
+ * draw, their drawing area, and how they are placed.
  */
 typedef struct BatchState {
     s32 blended;
     u32 semi_mode; /* 0 if not blended */
     s32 texels_drawn;
     VramRect area; /* in pixels of the scaled video memory */
-    u32 model;     /* as Gte_StartModel numbers them, or NO_MODEL */
+    Placement placement;
 } BatchState;
 
 /* A step across and down the screen, in the PS1's pixels. */
@@ -302,8 +344,13 @@ static const char gFragmentShader[] =
     "uniform bool true_color;\n"
     "uniform bool multisampled;\n"
     "uniform ivec2 target_origin;\n"
-    /* A model's faces taking the pixels they cover for it (see OpenGl_DrawModelBatch). */
+    /* The world's primitives taking the pixels they cover for it (see OpenGl_TakeFlatPixels). */
     "uniform bool taking_pixels;\n"
+    /*
+     * How much nearer the camera the depth is put, as a part of the
+     * distance (see OpenGl_DrawOnSurfaceBatch and OpenGl_DrawGroundBatch).
+     */
+    "uniform float pull;\n"
     "in Primitive {\n"
     "    vec2 texel;\n"
     "    vec3 color;\n"
@@ -419,7 +466,7 @@ static const char gFragmentShader[] =
     "    return uvec3(clamp(color + dither_offset, 0, 255) >> 3);\n"
     "}\n"
     "void main() {\n"
-    /* Taking pixels for a model gives them the farthest depth alone. */
+    /* Taking pixels for the world gives them the farthest depth alone. */
     "    if (taking_pixels) {\n"
     "        gl_FragDepth = 1.0;\n"
     "        return;\n"
@@ -462,7 +509,8 @@ static const char gFragmentShader[] =
     /* The framebuffer keeps each channel to 0 to 1. */
     "    pixel = vec4(drawn, float(mask_bit));\n"
     /* In perspective, gl_FragCoord.w is 1 over the distance from the camera. */
-    "    gl_FragDepth = clamp(-log2(gl_FragCoord.w) / float(DEPTH_BITS), 0.0, 1.0);\n"
+    "    float from_camera = (1.0 - pull) / gl_FragCoord.w;\n"
+    "    gl_FragDepth = clamp(log2(from_camera) / float(DEPTH_BITS), 0.0, 1.0);\n"
     "}\n";
 
 /*
@@ -516,6 +564,7 @@ static GLint gMultisampledLocation;
 static GLint gTargetOriginLocation;
 static GLint gTargetSizeLocation;
 static GLint gTakingPixelsLocation;
+static GLint gPullLocation;
 static GLuint gImageProgram;
 static GLint gImageScaleLocation;
 static GLint gImageVramScaleLocation;
@@ -648,40 +697,134 @@ static void OpenGl_SetBlending(const BatchState *state) {
 }
 
 /*
- * Draws a batch of a model's faces, which hide each other by depth, nearest
- * in front, as a depth buffer has them, but are drawn over everything else
- * in the game's order, as on the PS1. The game sorts a model's faces, as
- * all it draws, by the average depth of their corners: where two parts
- * meet, as at Mega Man's neck and elbows, faces of nearly the same depth
- * swap places as the model moves, and flicker.
- *
- * Each pixel's stencil value is the model that last drew it, or NO_MODEL.
- * First the faces take the pixels they cover that aren't the model's, at
- * the farthest depth, drawing nothing and reading no texels: a pixel taken
- * where a face's texel is see-through is left as it was, and the model's
- * faces after draw over it as they would have. Then the faces are drawn
- * where they are nearer than what the model drew there before. A
- * semi-transparent face leaves the depth as it was, as what is behind it
- * shows through.
+ * What the stencil of a pixel a batch draws over becomes: the value the
+ * batch's stencil test compares with, or, for a semi-transparent batch, what
+ * it was, as what is behind it shows through.
  */
-static void OpenGl_DrawModelBatch(void) {
-    GLint value = (gBatchState.model - 1) % STENCIL_MODELS + 1;
+static GLenum OpenGl_DrawnStencil(void) {
+    return gBatchState.blended ? GL_KEEP : GL_REPLACE;
+}
 
+/* After drawing the world, everything is drawn flat again, without a depth test, until the next of the world. */
+static void OpenGl_EndWorldBatch(void) {
+    gGl.DepthMask(GL_TRUE);
+    gGl.Disable(GL_DEPTH_TEST);
+    gGl.StencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    gGl.StencilFunc(GL_ALWAYS, STENCIL_FLAT, STENCIL_MASK);
+}
+
+/*
+ * The batch, of the world's primitives, takes the pixels it covers that
+ * something flat drew last, as a thing's, at the farthest depth, drawing
+ * nothing and reading no texels: a pixel taken where a texel is see-through
+ * is left as it was, and the world's primitives after draw over it as they
+ * would have. Flat is how the PS1 draws everything, in the game's order, so
+ * the world is drawn over it whatever depth was left there.
+ */
+static void OpenGl_TakeFlatPixels(void) {
     gGl.Enable(GL_DEPTH_TEST);
     gGl.DepthFunc(GL_ALWAYS);
     gGl.ColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     gGl.Uniform1i(gTakingPixelsLocation, TRUE);
-    gGl.StencilFunc(GL_NOTEQUAL, value, STENCIL_MASK);
+    /* A thing's stencil value is greater than a flat pixel's alone. */
+    gGl.StencilFunc(GL_GREATER, STENCIL_THING, STENCIL_MASK);
+    gGl.StencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
     gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
-    gGl.DepthFunc(GL_LEQUAL);
-    gGl.DepthMask(gBatchState.blended ? GL_FALSE : GL_TRUE);
-    gGl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     gGl.Uniform1i(gTakingPixelsLocation, FALSE);
-    gGl.StencilFunc(GL_EQUAL, value, STENCIL_MASK);
+    gGl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gGl.DepthFunc(GL_LEQUAL);
+}
+
+/*
+ * Draws a batch of the world's things, which hide each other and the
+ * ground by depth, nearest in front, as a depth buffer has them, but are
+ * drawn over anything flat in the game's order, as on the PS1. The game
+ * sorts all it draws by the average depth of each polygon's corners, which
+ * puts a large polygon, such as a fence, a floor slab or an elevator's
+ * floor, in front of or behind a small thing near it by the camera's angle
+ * rather than by where they meet; and, where two parts of a model meet, as
+ * at Mega Man's neck and elbows, faces of nearly the same depth swap places
+ * as it moves.
+ *
+ * They are drawn where they are nearer than what the world drew there
+ * before. A semi-transparent one leaves the depth as it was, as what is
+ * behind it shows through.
+ */
+static void OpenGl_DrawThingBatch(void) {
+    OpenGl_TakeFlatPixels();
+    gGl.DepthMask(gBatchState.blended ? GL_FALSE : GL_TRUE);
+    /* Where a thing or the ground drew last. */
+    gGl.StencilFunc(GL_LEQUAL, STENCIL_THING, STENCIL_MASK);
+    gGl.StencilOp(GL_KEEP, GL_KEEP, OpenGl_DrawnStencil());
     gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
-    gGl.DepthMask(GL_TRUE);
-    gGl.Disable(GL_DEPTH_TEST);
-    gGl.StencilFunc(GL_ALWAYS, NO_MODEL, STENCIL_MASK);
+    OpenGl_EndWorldBatch();
+}
+
+/*
+ * Draws a batch of the ground's primitives, its cells and tiles. Where a
+ * thing drew last, the ground is drawn only where nearer than it, as a
+ * thing would be. Over the ground itself, the game's order decides between
+ * pieces at nearly the same depth, and depth between the rest.
+ *
+ * The ground's pieces meet along shared edges, where they overlap by a
+ * sliver: solid triangles are moved out at their edges to close seams, and
+ * a cell split in four meets a whole neighbour at points that are only
+ * nearly on its edge. By depth alone, whichever piece is a hair nearer at
+ * each pixel of a sliver wins it, which the least change of a corner
+ * between pictures turns over: edges flickered with the camera still. By
+ * the game's order alone, a wall drawn after the top of a block in front of
+ * it, as its average depth can put it, covers that top.
+ *
+ * An opaque batch first finds the nearest of the ground at each pixel, as
+ * a depth buffer would, marking the pixels where that is nearer than a
+ * thing drawn there as the ground's. Then every piece of the ground within
+ * GROUND_TIE of the nearest is drawn there, in the game's order, the last
+ * on top; the depth stays the nearest. A semi-transparent batch leaves the
+ * depth as it was, as what is behind it shows through.
+ */
+static void OpenGl_DrawGroundBatch(void) {
+    OpenGl_TakeFlatPixels();
+    if (gBatchState.blended) {
+        /* Over a thing, where nearer than it. */
+        gGl.DepthMask(GL_FALSE);
+        gGl.StencilFunc(GL_EQUAL, STENCIL_THING, STENCIL_MASK);
+        gGl.StencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+        gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
+    } else {
+        /* Depth alone: the nearest, marked as the ground's where the batch is it. */
+        gGl.ColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        gGl.StencilFunc(GL_ALWAYS, STENCIL_GROUND, STENCIL_MASK);
+        gGl.StencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+        gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
+        gGl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        gGl.DepthMask(GL_FALSE);
+    }
+    /* Over the ground, each piece within GROUND_TIE of the nearest, in the game's order. */
+    gGl.Uniform1f(gPullLocation, GROUND_TIE);
+    gGl.StencilFunc(GL_EQUAL, STENCIL_GROUND, STENCIL_MASK);
+    gGl.StencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
+    gGl.Uniform1f(gPullLocation, 0.0f);
+    OpenGl_EndWorldBatch();
+}
+
+/*
+ * Draws a batch of primitives lying on a surface of the world, as a shadow
+ * lies on the ground. They are drawn over whatever is there in the game's
+ * order, as on the PS1, and become things of the world, a little nearer
+ * the camera than they are: the surface under them would hide them by
+ * depth if they were tested against it, where the game makes them flat but
+ * the ground isn't, and so would the surface drawn again after them at the
+ * same place, as the floor's slabs are at their seams.
+ */
+static void OpenGl_DrawOnSurfaceBatch(void) {
+    gGl.Enable(GL_DEPTH_TEST);
+    gGl.DepthFunc(GL_ALWAYS);
+    gGl.Uniform1f(gPullLocation, ON_SURFACE_PULL);
+    gGl.StencilFunc(GL_ALWAYS, STENCIL_THING, STENCIL_MASK);
+    gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
+    gGl.Uniform1f(gPullLocation, 0.0f);
+    OpenGl_EndWorldBatch();
 }
 
 /* Draws the batch, and empties it. */
@@ -699,10 +842,19 @@ static void OpenGl_Flush(void) {
     OpenGl_SetBlending(&gBatchState);
     gGl.BindBuffer(GL_ARRAY_BUFFER, gVertexBuffer);
     gGl.BufferData(GL_ARRAY_BUFFER, gBatchLength * sizeof(gBatch[0]), gBatch, GL_STREAM_DRAW);
-    if (gBatchState.model == NO_MODEL) {
+    switch (gBatchState.placement) {
+    case PLACED_FLAT:
         gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
-    } else {
-        OpenGl_DrawModelBatch();
+        break;
+    case PLACED_GROUND:
+        OpenGl_DrawGroundBatch();
+        break;
+    case PLACED_THING:
+        OpenGl_DrawThingBatch();
+        break;
+    case PLACED_ON_SURFACE:
+        OpenGl_DrawOnSurfaceBatch();
+        break;
     }
     gBatchLength = 0;
 }
@@ -769,7 +921,7 @@ static void OpenGl_AreaAcross(const GpuStyle *style, float *left, float *right) 
     }
 }
 
-static BatchState OpenGl_BatchState(const GpuStyle *style, s32 blended, s32 texels_drawn, u32 model) {
+static BatchState OpenGl_BatchState(const GpuStyle *style, s32 blended, s32 texels_drawn, Placement placement) {
     BatchState state;
     float left;
     float right;
@@ -782,14 +934,14 @@ static BatchState OpenGl_BatchState(const GpuStyle *style, s32 blended, s32 texe
     state.area.top = style->area_top * gScale;
     state.area.right = lroundf(right * gScale);
     state.area.bottom = (style->area_bottom + 1) * gScale;
-    state.model = model;
+    state.placement = placement;
     return state;
 }
 
 static s32 OpenGl_SameBatchState(const BatchState *a, const BatchState *b) {
     return a->blended == b->blended && a->semi_mode == b->semi_mode && a->texels_drawn == b->texels_drawn
         && a->area.left == b->area.left && a->area.top == b->area.top && a->area.right == b->area.right
-        && a->area.bottom == b->area.bottom && a->model == b->model;
+        && a->area.bottom == b->area.bottom && a->placement == b->placement;
 }
 
 /* Adds triangles' vertices to the batch, drawing what is in it first if it is drawn differently or full. */
@@ -803,12 +955,11 @@ static void OpenGl_Add(const OpenGlVertex *vertices, u32 count, BatchState state
 }
 
 /*
- * Draws a primitive's triangles, which cover `bounds`, faces of `model` or
- * of NO_MODEL. A picture's are no part of video memory, which the copy is
- * of.
+ * Draws a primitive's triangles, which cover `bounds`, placed as asked. A
+ * picture's are no part of video memory, which the copy is of.
  */
 static void OpenGl_DrawPrimitive(const OpenGlVertex *vertices, u32 count, GpuBounds bounds, const GpuStyle *style,
-                                 u32 model) {
+                                 Placement placement) {
     float area_left;
     float area_right;
 
@@ -819,10 +970,10 @@ static void OpenGl_DrawPrimitive(const OpenGlVertex *vertices, u32 count, GpuBou
         OpenGl_FreshenTexture(style);
     }
     if (style->textured && style->semi_transparent) {
-        OpenGl_Add(vertices, count, OpenGl_BatchState(style, FALSE, TEXELS_OPAQUE, model));
-        OpenGl_Add(vertices, count, OpenGl_BatchState(style, TRUE, TEXELS_SEMI_TRANSPARENT, model));
+        OpenGl_Add(vertices, count, OpenGl_BatchState(style, FALSE, TEXELS_OPAQUE, placement));
+        OpenGl_Add(vertices, count, OpenGl_BatchState(style, TRUE, TEXELS_SEMI_TRANSPARENT, placement));
     } else {
-        OpenGl_Add(vertices, count, OpenGl_BatchState(style, style->semi_transparent, TEXELS_ALL, model));
+        OpenGl_Add(vertices, count, OpenGl_BatchState(style, style->semi_transparent, TEXELS_ALL, placement));
     }
     if (!OpenGl_DrawingVram()) {
         return;
@@ -1048,19 +1199,35 @@ static void OpenGl_Expand(OpenGlVertex vertices[3]) {
 }
 
 /*
+ * How a triangle with these corners and style, drawn in perspective or
+ * not, is placed among the others (see Placement).
+ */
+static Placement OpenGl_TrianglePlacement(const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2,
+                                          const GpuStyle *style, s32 in_perspective) {
+    if (!in_perspective) {
+        return PLACED_FLAT;
+    }
+    if (style->of_ground) {
+        return PLACED_GROUND;
+    }
+    if (v0->on_surface && v1->on_surface && v2->on_surface) {
+        return PLACED_ON_SURFACE;
+    }
+    return PLACED_THING;
+}
+
+/*
  * A triangle. One whose three corners the GTE projected is part of a 3D
  * model or scene: with bilinear filtering its texels are filtered, and in
  * precise geometry, if their positions are known, it is drawn in
- * perspective, expanded if solid and not cut off near the camera, and, if
- * it is a face of a model, hiding and hidden by the model's other faces by
- * depth. Others, such as text and menus, are drawn flat, even where smooth
- * motion places their corners at exact positions, and keep their sharp
- * texels.
+ * perspective, expanded if solid and not cut off near the camera, as part
+ * of the world (see Placement). Others, such as text and menus, are drawn
+ * flat, even where smooth motion places their corners at exact positions,
+ * and keep their sharp texels.
  */
 static void OpenGl_DrawTriangle(const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2, const GpuStyle *style) {
     s32 projected = v0->projected && v1->projected && v2->projected;
     s32 in_perspective = projected && gPreciseGeometry && v0->precise && v1->precise && v2->precise;
-    s32 of_model = in_perspective && v0->model == v1->model && v1->model == v2->model;
     OpenGlVertex vertices[3];
     u32 i;
 
@@ -1076,7 +1243,8 @@ static void OpenGl_DrawTriangle(const GpuVertex *v0, const GpuVertex *v1, const 
     if (in_perspective && !style->semi_transparent && !OpenGl_CutNearCamera(vertices, 3)) {
         OpenGl_Expand(vertices);
     }
-    OpenGl_DrawPrimitive(vertices, 3, OpenGl_Bounds(vertices, 3), style, of_model ? v0->model : NO_MODEL);
+    OpenGl_DrawPrimitive(vertices, 3, OpenGl_Bounds(vertices, 3), style,
+                         OpenGl_TrianglePlacement(v0, v1, v2, style, in_perspective));
 }
 
 /* A vertex moved across and down, its texel with it. */
@@ -1114,7 +1282,7 @@ static void OpenGl_DrawRectangle(const GpuVertex *corner, s32 width, s32 height,
     for (i = 0; i < 6; i++) {
         vertices[i].flags |= VERTEX_RECTANGLE;
     }
-    OpenGl_DrawPrimitive(vertices, 6, OpenGl_Bounds(vertices, 6), style, NO_MODEL);
+    OpenGl_DrawPrimitive(vertices, 6, OpenGl_Bounds(vertices, 6), style, PLACED_FLAT);
 }
 
 /* Transfers that wrap around video memory's edges aren't in this renderer yet. */
@@ -1139,7 +1307,7 @@ static void OpenGl_Fill(s32 x, s32 y, s32 width, s32 height, u16 pixel) {
     OpenGl_Scissor(scaled);
     gGl.ClearColor(OpenGl_Channel(pixel, 0), OpenGl_Channel(pixel, GREEN_SHIFT), OpenGl_Channel(pixel, BLUE_SHIFT),
                    pixel & PIXEL_MASK_BIT ? 1.0f : 0.0f);
-    /* The stencil is cleared to NO_MODEL. */
+    /* The stencil is cleared to STENCIL_FLAT. */
     gGl.Clear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
     if (OpenGl_DrawingVram()) {
         OpenGl_MarkStale(x, y, x + width, y + height);
@@ -1193,6 +1361,7 @@ static void OpenGl_SetUpProgram(void) {
     gTargetOriginLocation = Gl_UniformLocation(gProgram, "target_origin");
     gTargetSizeLocation = Gl_UniformLocation(gProgram, "target_size");
     gTakingPixelsLocation = Gl_UniformLocation(gProgram, "taking_pixels");
+    gPullLocation = Gl_UniformLocation(gProgram, "pull");
 
     gImageProgram = Gl_CreateProgram(gImageVertexShader, gImageFragmentShader);
     gGl.UseProgram(gImageProgram);
@@ -1272,13 +1441,13 @@ static void OpenGl_Init(void) {
     OpenGl_SetUpProgram();
     OpenGl_SetUpVertices();
     /*
-     * Everything drawn gives the pixels it draws its stencil value: NO_MODEL
-     * but while OpenGl_DrawModelBatch draws. Without a stencil buffer, as
-     * the window's, the stencil test lets everything through.
+     * Everything drawn gives the pixels it draws its stencil value:
+     * STENCIL_FLAT but while the world's primitives draw. Without a stencil
+     * buffer, as the window's, the stencil test lets everything through.
      */
     gGl.Enable(GL_STENCIL_TEST);
     gGl.StencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-    gGl.StencilFunc(GL_ALWAYS, NO_MODEL, STENCIL_MASK);
+    gGl.StencilFunc(GL_ALWAYS, STENCIL_FLAT, STENCIL_MASK);
     OpenGl_CreateVram();
     /* Video memory starts out black, as the software renderer's does. */
     OpenGl_Fill(0, 0, VRAM_WIDTH, VRAM_HEIGHT, 0);

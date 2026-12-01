@@ -10,7 +10,17 @@
  *
  * A cutscene skips when start, Pause's button, is pressed. Menu's, select,
  * skips too, as Escape does on a PC: while the game checks for the skip,
- * select pressed counts as start pressed. Nothing else sees it so.
+ * select pressed counts as start pressed. Nothing else sees it so. With
+ * Skip opening set, the opening that follows the boot logos sees start
+ * pressed until it skips; the one New Game plays doesn't.
+ *
+ * Jumping with a strafe held hops Mega Man sideways, the game's dodge, as
+ * does jumping with its right stick pushed across. The game makes a
+ * strafe of the left stick pushed across, so moving sideways and jumping
+ * dodges; with jump_and_move_dodge off it doesn't, and only the Strafe
+ * and Dodge controls (input.c) do. The mouse never does. The game looks
+ * for the hop a few frames into the jump, so a Dodge control's press is
+ * kept until it does.
  *
  * The game's View option starts at Normal, not Reverse as on the PS1, so
  * that moving the mouse or the stick up looks up, as PC games have it. A
@@ -30,6 +40,7 @@
 #include "native.h"
 #include "object.h"
 #include "pad.h"
+#include "settings.h"
 #include "symbols.h"
 
 /* The game overlay's func_800C3CB4, which copies the controls Mega Man's code uses, and how it starts. */
@@ -51,6 +62,19 @@ static const OverlayCode gCheckCutsceneSkipCode = {3, 0x8F2BC45E};
 #define CHECK_INTERACT_HELD 0x800B893C
 static const OverlayCode gCheckInteractHeldCode = {3, 0xA6A5A089};
 
+/*
+ * The game overlay's func_800CAF0C and func_800CB008, which start Mega
+ * Man's side hop as he jumps, the first either way by his right stick's
+ * push across or by a strafe held, the second, which func_800CA80C calls
+ * in a state of his not yet known, by a strafe held among others; and how
+ * each starts. The right stick across is in the first of his unk118.
+ */
+#define START_SIDE_HOP 0x800CAF0C
+static const OverlayCode gStartSideHopCode = {7, 0xDFD56116};
+#define START_OTHER_SIDE_HOP 0x800CB008
+static const OverlayCode gStartOtherSideHopCode = {7, 0xEF2B1723};
+#define RIGHT_STICK_ACROSS 0
+
 /* What Mega Man has on his feet (unk1A3), numbered as the game's list of their names has them. */
 #define SHOES_JET_SKATES 1
 #define SHOES_HYDROJETS 2
@@ -65,17 +89,43 @@ static const OverlayCode gCheckInteractHeldCode = {3, 0xA6A5A089};
 #define PLAYER_SKATING 3
 #define PLAYER_SKATING_IN_AIR 9
 
+/*
+ * With which func_800C3CB4 gives Mega Man no stick, the controller's
+ * buttons being given no more than a script's: either bit of his unkC2
+ * (0x40 set by func_800C1148, as a script takes him over, as through a
+ * door), or the first byte of D_8007CED0 at 0x40.
+ */
+#define CONTROLS_NONE 0x80
+#define CONTROLS_SCRIPTED 0x40
+#define SCRIPT_TAKES_CONTROLS 0x40
+
+/* GameMode_Logos's game mode, which shows the boot logos and then starts the opening. */
+#define GAME_MODE_LOGOS 1
+
 static u32 gBootAddress;
+static u32 gLogosAddress;
+static const GameState *gGameState;
+/* The opening after the boot logos is to be skipped, and hasn't been yet. */
+static s32 gSkippingOpening;
 static u32 gReadControllersAddress;
 static Unk8009C7F8 *gGameSettings;
 static Pad *gMenusPad;
 static Pad *gFieldPad;
 static const Object00 *gPlayerObject;
+static const u8 *gScriptTakingControls; /* D_8007CED0's first byte */
 
 /* As GameMode_Boot, which clears the game's options, with View then set to Normal. */
 static void PlayerInput_Boot(void) {
     Bridge_CallReplaced(gBootAddress);
     gGameSettings->unk4C.bytes[VIEW_NORMAL_BYTE] = TRUE;
+}
+
+/* As GameMode_Logos: once it has started the opening, the opening is skipped if the settings say so. */
+static void PlayerInput_Logos(void) {
+    Bridge_CallReplaced(gLogosAddress);
+    if (gGameState->mode != GAME_MODE_LOGOS) {
+        gSkippingOpening = gSettings.skip_opening;
+    }
 }
 
 /*
@@ -90,15 +140,26 @@ static void PlayerInput_ReadControllers(void) {
     Input_GameReadControllers();
 }
 
+/* Whether func_800C3CB4 gives Mega Man the controller's stick, rather than none. */
+static s32 PlayerInput_StickIsGiven(void) {
+    return !(gPlayerObject->unkC2 & (CONTROLS_NONE | CONTROLS_SCRIPTED)) &&
+           *gScriptTakingControls != SCRIPT_TAKES_CONTROLS;
+}
+
 /*
  * As func_800C3CB4, with the field's reading of the controls in gPad1. Mega
  * Man is being steered. A press of the Interact button only for Skate
- * isn't one for what is in front of him.
+ * isn't one for what is in front of him. Without the stick, he has no
+ * mouse either: a script walking him through a door goes on calling the
+ * functions that turn him by the stick.
  */
 static void PlayerInput_CopyPlayerControls(void) {
     Pad menus = *gMenusPad;
 
     Input_NoteSteering();
+    if (!PlayerInput_StickIsGiven()) {
+        MouseLook_DropFrame();
+    }
     *gMenusPad = *gFieldPad;
     if (Input_InteractButtonIsSkates()) {
         gMenusPad->pressed &= ~PlayerInput_ActionButtons(Controls_Value(CONTROL_INTERACT));
@@ -108,17 +169,51 @@ static void PlayerInput_CopyPlayerControls(void) {
     *gMenusPad = menus;
 }
 
-/* As func_800C10B4, with select pressed counting as start pressed. */
+/* As func_800C10B4, with select pressed counting as start pressed, and start pressed while the opening is skipped. */
 static u32 PlayerInput_CheckCutsceneSkip(void) {
     u16 pressed = gMenusPad->pressed;
     u32 skip;
 
-    if (pressed & PAD_SELECT) {
+    if ((pressed & PAD_SELECT) || gSkippingOpening) {
         gMenusPad->pressed |= PAD_START;
     }
     skip = Bridge_CallReplaced(CHECK_CUTSCENE_SKIP);
     gMenusPad->pressed = pressed;
+    if (skip) {
+        gSkippingOpening = FALSE;
+    }
     return skip;
+}
+
+/*
+ * As func_800CAF0C or func_800CB008, which start a side hop, but a right
+ * stick the mouse pushes is taken as at rest: turning with the mouse as he
+ * jumps doesn't hop him. With jump_and_move_dodge off, a strafe is taken as
+ * held only when its own control holds it, not when the game makes it of
+ * the left stick pushed across (Pad_Read). A Dodge control's press,
+ * however short, leaves its strafe held for the next look.
+ */
+static u32 PlayerInput_StartSideHop(Object00 *player) {
+    u32 address = Native_CalledAddress();
+    s8 across = player->unk118[RIGHT_STICK_ACROSS];
+    u16 held = player->unk10E;
+    Control dodge = Input_TakeDodge();
+    u32 hops;
+
+    if (Input_MousePushesRightStick()) {
+        player->unk118[RIGHT_STICK_ACROSS] = 0;
+    }
+    if (!gSettings.jump_and_move_dodge && !Input_StrafeHeld()) {
+        player->unk10E &= ~(PlayerInput_ActionButtons(Controls_Value(CONTROL_STRAFE_LEFT))
+                            | PlayerInput_ActionButtons(Controls_Value(CONTROL_STRAFE_RIGHT)));
+    }
+    if (dodge != CONTROL_COUNT) {
+        player->unk10E |= PlayerInput_ActionButtons(Controls_Value(dodge));
+    }
+    hops = Bridge_CallReplaced(address);
+    player->unk118[RIGHT_STICK_ACROSS] = across;
+    player->unk10E = held;
+    return hops;
 }
 
 u16 PlayerInput_ActionButtons(u32 action) {
@@ -155,12 +250,16 @@ static u32 PlayerInput_CheckInteractHeld(void) {
 
 void PlayerInput_Init(void) {
     gBootAddress = Symbols_AddressOf("GameMode_Boot");
+    gLogosAddress = Symbols_AddressOf("GameMode_Logos");
+    gGameState = Memory_HostAddress(Symbols_AddressOf("gGameState"));
     gReadControllersAddress = Symbols_AddressOf("Pad_ReadAll");
     gGameSettings = Memory_HostAddress(Symbols_AddressOf("D_8009C7F8"));
     gMenusPad = Memory_HostAddress(Symbols_AddressOf("gPad1"));
     gFieldPad = Memory_HostAddress(Symbols_AddressOf("gPad2"));
     gPlayerObject = Memory_HostAddress(Symbols_AddressOf("gPlayer"));
+    gScriptTakingControls = Memory_HostAddress(Symbols_AddressOf("D_8007CED0"));
     Native_Register(gBootAddress, NATIVE_FUNCTION(PlayerInput_Boot));
+    Native_Register(gLogosAddress, NATIVE_FUNCTION(PlayerInput_Logos));
     Native_Register(gReadControllersAddress, NATIVE_FUNCTION(PlayerInput_ReadControllers));
     Native_RegisterInOverlay(COPY_PLAYER_CONTROLS, NATIVE_FUNCTION(PlayerInput_CopyPlayerControls),
                              gCopyPlayerControlsCode);
@@ -168,4 +267,7 @@ void PlayerInput_Init(void) {
                              gCheckCutsceneSkipCode);
     Native_RegisterInOverlay(CHECK_INTERACT_HELD, NATIVE_FUNCTION(PlayerInput_CheckInteractHeld),
                              gCheckInteractHeldCode);
+    Native_RegisterInOverlay(START_SIDE_HOP, NATIVE_FUNCTION(PlayerInput_StartSideHop), gStartSideHopCode);
+    Native_RegisterInOverlay(START_OTHER_SIDE_HOP, NATIVE_FUNCTION(PlayerInput_StartSideHop),
+                             gStartOtherSideHopCode);
 }

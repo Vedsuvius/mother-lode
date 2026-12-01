@@ -11,6 +11,9 @@ void Window_Open(const char *title);
 
 void Window_SizeInPixels(s32 *width, s32 *height);
 
+/* How many times a second the monitor the window is on refreshes, as SDL has it, or 60 if SDL can't say. */
+double Window_RefreshRate(void);
+
 /* Sets what draws the window's picture, at the size given in pixels, whenever it needs drawing. */
 void Window_SetDrawFunction(void (*draw)(s32 width, s32 height));
 
@@ -36,5 +39,8 @@ void Window_Poll(void);
  * it up.
  */
 void Window_PollWhileWaiting(void);
+
+/* How long until the window is next due a picture, in seconds: 0 with an unlimited fps cap, which wants one now. */
+double Window_SecondsUntilDraw(void);
 
 #endif /* WINDOW_H */

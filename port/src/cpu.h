@@ -1,7 +1,9 @@
 #ifndef CPU_H
 #define CPU_H
 
+#include "code_blocks.h"
 #include "common.h"
+#include "instruction.h"
 #include "precision.h"
 
 /* Every instruction is 4 bytes, and a jump or branch's delay slot is the next one. */
@@ -49,5 +51,15 @@ void Cpu_Run(Cpu *cpu, u32 stop_address);
  * native function replaces the code there (see Bridge_CallReplaced).
  */
 void Cpu_RunReplaced(Cpu *cpu, u32 stop_address);
+
+/*
+ * Interprets one instruction, at `address`, with pc there: a jump or branch
+ * sets next_pc, where its delay slot goes on to. The recompiler leaves the
+ * instructions it doesn't compile to this.
+ */
+void Cpu_ExecuteInstruction(Cpu *cpu, u32 address, const DecodedInstruction *instruction);
+
+/* Interprets a block, from its first instruction at pc; returns how many instructions ran. */
+u32 Cpu_InterpretBlock(Cpu *cpu, const CodeBlock *block);
 
 #endif /* CPU_H */

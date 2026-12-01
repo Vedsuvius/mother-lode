@@ -1,6 +1,7 @@
 #include "effects.h"
 
 #include <SDL3/SDL.h>
+#include <math.h>
 #include <string.h>
 
 #include "bridge.h"
@@ -12,6 +13,7 @@
 #include "primitive.h"
 #include "scratchpad.h"
 #include "screen_motion.h"
+#include "turned_quad.h"
 
 /* func_800390E8, which draws the effects' entries. */
 #define DRAW_EFFECTS 0x800390E8
@@ -75,15 +77,15 @@
 #define GLOW_CORNERS_KEPT (COARSE_ANGLES * 4)
 #define GLOW_MOST_STEP 64
 
-/* A textured quad: a sprite's entry, which becomes its packet where it is. */
-typedef struct {
-    u32 tag;
-    u32 color; /* with the command */
-    struct {
-        u32 point;
-        u32 texel;
-    } corners[4];
-} SpriteEntry;
+/*
+ * How much farther, in pixels, the glow at a glow's place in the order
+ * among the frame before's can have been going from it than the nearest,
+ * and still be taken for it (Effects_UnplacedGlowBefore). A guess: more
+ * than a boss's eyes, a few pixels apart, can move in a frame where how
+ * they were moving isn't known yet, as they start to; less than enemies'
+ * eyes and their shots lie apart.
+ */
+#define GLOW_ORDER_SLACK 16
 
 /* A glow's entry, as far as the port reads it. */
 typedef struct {
@@ -108,16 +110,6 @@ typedef struct {
     u8 unk1C[4];
 } RingEntry;
 
-/* A shaded quad: its tag, then each corner's colour and point. */
-typedef struct {
-    u32 tag;
-    struct {
-        u32 color;
-        u32 point;
-    } corners[4];
-} ShadedQuad;
-
-SDL_COMPILE_TIME_ASSERT(sprite_entry_size, sizeof(SpriteEntry) == TEXTURED_QUAD_WORDS * sizeof(u32));
 SDL_COMPILE_TIME_ASSERT(glow_entry_size, sizeof(GlowEntry) == GLOW_ENTRY_WORDS * sizeof(u32));
 SDL_COMPILE_TIME_ASSERT(ring_entry_size, sizeof(RingEntry) == RING_ENTRY_WORDS * sizeof(u32));
 SDL_COMPILE_TIME_ASSERT(shaded_quad_size, sizeof(ShadedQuad) == SHADED_QUAD_WORDS * sizeof(u32));
@@ -141,6 +133,12 @@ typedef struct {
     s16 corners[GLOW_CORNERS_KEPT][2]; /* each across and down from its middle on the screen, in the order drawn */
     s32 found;                         /* a glow of the next frame was found to be it */
     s32 placed;                        /* its middle is a point the GTE projected, with its record */
+    /*
+     * One placed on the screen without a record: how far its middle moved
+     * since the glow of the frame before it was found to be, or 0.
+     */
+    s32 step_x;
+    s32 step_y;
 } KeptGlow;
 
 /* The glows a frame of the game's drew. */
@@ -188,7 +186,7 @@ static u32 Effects_Kind(const u8 *entry) {
 static u32 Effects_EntrySize(u32 kind) {
     switch (kind & KIND_MASK) {
     case KIND_SPRITE:
-        return sizeof(SpriteEntry);
+        return sizeof(TurnedQuad);
     case KIND_GLOW:
     case KIND_GLOW_ON_SCREEN:
         return sizeof(GlowEntry);
@@ -262,12 +260,15 @@ static void Effects_WatchProjection(PreciseVertex *vertex) {
         if (listed->kind == KIND_GLOW) {
             Effects_Identify(vertex, KIND_GLOW, 0, 0);
         } else {
-            Effects_Identify(vertex, KIND_SPRITE, ((const SpriteEntry *)listed->entry)->corners[0].texel >> 16, 0);
+            Effects_Identify(vertex, KIND_SPRITE, ((const TurnedQuad *)listed->entry)->corners[0].texel >> 16, 0);
         }
         listed->middle = *vertex;
         listed->has_middle = TRUE;
     }
 }
+
+/* Whether the lock-on reticle was drawn in the frame the game last drew. */
+static s32 gReticleShown;
 
 /* The next listed entry with a place in the world, which is what the game sees; NULL with none left. */
 static ListedEntry *Effects_NextSeen(void) {
@@ -373,24 +374,37 @@ static KeptGlow *Effects_GlowBefore(const GlowShape *shape, s32 middle_x, s32 mi
     return nearest;
 }
 
+/* How far a kept glow's middle was going from a middle now, in pixels: on from where it was, by as far as it last moved. */
+static double Effects_DistanceFromGoing(const KeptGlow *glow, s32 middle_x, s32 middle_y) {
+    s32 across = glow->middle_x + glow->step_x - middle_x;
+    s32 down = glow->middle_y + glow->step_y - middle_y;
+
+    return sqrt((double)across * across + (double)down * down);
+}
+
 /*
  * The glow of the frame before that a glow placed on the screen without a
- * projected point's record is: the one with as many glows of its shape
- * without a record before it in that frame as this one has in this, its
- * middle near enough. The game draws such glows in the same order each
- * frame, as a boss's four eyes, which are alike and a few pixels apart, so
- * that their order tells them apart where nearness can't; NULL if there is
- * none.
+ * projected point's record is: of its shape and as many corners, not found
+ * already, and going nearest its middle now, within GLOW_MOST_STEP, as a
+ * shot's corners are found (corner_match.h). Enemies' eyes and their shots,
+ * alike, change places in the game's order from frame to frame, so a glow
+ * found by its place in the order took another's and flew in from it. But
+ * the game draws a boss's four eyes, alike and a few pixels apart, in the
+ * same order each frame, which tells them apart where nearness can't: the
+ * glow at the same place in the order among the frame before's, if it was
+ * going nearly as near, within GLOW_ORDER_SLACK, is the one. NULL if none
+ * is.
  */
-static const KeptGlow *Effects_UnplacedGlowBefore(const GlowShape *shape, u32 corner_count, s32 middle_x,
-                                                  s32 middle_y) {
+static KeptGlow *Effects_UnplacedGlowBefore(const GlowShape *shape, u32 corner_count, s32 middle_x, s32 middle_y) {
     const KeptGlows *now = &gKeptGlows[gFrameCount % GLOW_FRAMES_KEPT];
     u16 frame = gFrameCount - 1;
-    const KeptGlows *kept = &gKeptGlows[frame % GLOW_FRAMES_KEPT];
-    const KeptGlow *glow;
+    KeptGlows *kept = &gKeptGlows[frame % GLOW_FRAMES_KEPT];
+    KeptGlow *glow;
+    KeptGlow *nearest = NULL;
+    KeptGlow *in_order = NULL;
+    double nearest_distance = 0.0;
+    double distance;
     u32 before_it = 0;
-    s32 across;
-    s32 down;
     u32 i;
 
     if (now->frame == gFrameCount) {
@@ -407,12 +421,24 @@ static const KeptGlow *Effects_UnplacedGlowBefore(const GlowShape *shape, u32 co
             continue;
         }
         if (before_it-- == 0) {
-            across = glow->middle_x - middle_x;
-            down = glow->middle_y - middle_y;
-            return across * across + down * down <= GLOW_MOST_STEP * GLOW_MOST_STEP ? glow : NULL;
+            in_order = glow;
+        }
+        distance = Effects_DistanceFromGoing(glow, middle_x, middle_y);
+        if (!glow->found && (nearest == NULL || distance < nearest_distance)) {
+            nearest = glow;
+            nearest_distance = distance;
         }
     }
-    return NULL;
+    if (nearest == NULL || nearest_distance > GLOW_MOST_STEP) {
+        return NULL;
+    }
+    if (in_order != NULL && !in_order->found
+        && Effects_DistanceFromGoing(in_order, middle_x, middle_y)
+               <= MIN(nearest_distance + GLOW_ORDER_SLACK, GLOW_MOST_STEP)) {
+        nearest = in_order;
+    }
+    nearest->found = TRUE;
+    return nearest;
 }
 
 /* Keeps a glow drawn in this frame for the next, its corners still to fill in; NULL if there is no room. */
@@ -431,6 +457,8 @@ static KeptGlow *Effects_KeepGlow(const GlowShape *shape, u32 corner_count, s32 
     glow->corner_count = corner_count;
     glow->found = FALSE;
     glow->placed = placed;
+    glow->step_x = 0;
+    glow->step_y = 0;
     return glow;
 }
 
@@ -450,6 +478,10 @@ static void Effects_KeepUnplacedGlowCorners(const GlowShape *shape, s32 middle_x
     u32 *word;
     u32 i;
 
+    if (before != NULL && now != NULL) {
+        now->step_x = middle_x - before->middle_x;
+        now->step_y = middle_y - before->middle_y;
+    }
     for (i = 0; i < corner_count; i++) {
         word = Effects_GlowCorner(quads, i);
         if (before != NULL) {
@@ -502,20 +534,27 @@ static void Effects_KeepGlowCorners(const GlowShape *shape, u32 middle_kept, s32
 }
 
 /*
- * A drawn sprite's four corners move between frames as its middle does:
- * each following its own turn would have the two the game works out from
- * the others go two ways, one for each of the quad's triangles.
+ * A drawn sprite is a turned quad (turned_quad.h), as the core of a crystal
+ * drop is: the two corners the game worked out on the screen are given
+ * their exact places too. All four move between frames as its middle does,
+ * the one point of a sprite known by what it is (Effects_WatchProjection).
  */
 static void Effects_FollowSprite(const ListedEntry *listed) {
-    SpriteEntry *sprite = (SpriteEntry *)listed->entry;
+    TurnedQuad *sprite = (TurnedQuad *)listed->entry;
+    PreciseVertex records[TURNED_QUAD_CORNERS];
     u32 middle_kept;
     u32 i;
 
-    if (listed->has_middle) {
-        middle_kept = ScreenMotion_KeepPoint(&listed->middle);
-        for (i = 0; i < 4; i++) {
-            ScreenMotion_KeepAbout(&sprite->corners[i].point, middle_kept, 0, 0);
-        }
+    if (!listed->has_middle) {
+        return;
+    }
+    if (TurnedQuad_Project(sprite, records)) {
+        Precision_SetInMemory(&sprite->corners[FIRST_TURNED].point, &records[FIRST_TURNED]);
+        Precision_SetInMemory(&sprite->corners[OPPOSITE_TURNED].point, &records[OPPOSITE_TURNED]);
+    }
+    middle_kept = ScreenMotion_KeepPoint(&listed->middle);
+    for (i = 0; i < TURNED_QUAD_CORNERS; i++) {
+        ScreenMotion_KeepAbout(&sprite->corners[i].point, middle_kept, 0, 0);
     }
 }
 
@@ -616,7 +655,8 @@ static void Effects_DrawReticle(void) {
     u32 corner;
 
     Bridge_CallReplaced(DRAW_RETICLE);
-    if ((ShadedQuad *)gNextPrimitive != triangles + RETICLE_TRIANGLES) {
+    gReticleShown = (ShadedQuad *)gNextPrimitive == triangles + RETICLE_TRIANGLES;
+    if (!gReticleShown) {
         return;
     }
     for (triangle = 0; triangle < RETICLE_TRIANGLES; triangle++) {
@@ -624,6 +664,10 @@ static void Effects_DrawReticle(void) {
             Effects_IdentifyReticleCorner(&triangles[triangle].corners[corner].point, triangle, corner);
         }
     }
+}
+
+s32 Effects_ReticleShown(void) {
+    return gReticleShown;
 }
 
 void Effects_Init(void) {

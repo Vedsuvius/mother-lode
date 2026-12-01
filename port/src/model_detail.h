@@ -11,10 +11,11 @@
  * suited the PS1's small picture, so at higher resolutions characters a few
  * steps away turn blocky and lose their faces. For full detail, the port
  * rewrites the instructions that compare the limits, so that the finest mesh
- * is always picked.
+ * is always picked, and those that leave out the sides of a tile the
+ * camera's yaw says face away, which some views can see.
  */
 
-/* Has the game draw every model at its finest mesh, or pick by distance as it did. */
+/* Has the game draw every model at its finest mesh and every tile's sides, or leave detail out as it did. */
 void ModelDetail_SetFull(s32 full);
 
 #endif /* MODEL_DETAIL_H */

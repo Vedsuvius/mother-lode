@@ -42,6 +42,7 @@ typedef struct ControlInfo {
 
 #define MOVE_DESCRIPTION "Pushes the left stick all the way, as a controller's left stick does."
 #define LOOK_DESCRIPTION "Pushes the right stick all the way, as the mouse does, tilting the camera."
+#define DODGE_DESCRIPTION "Hops sideways: Jump with that side's Strafe held, the game's own dodge."
 #define MENU_DIRECTION_DESCRIPTION "The d-pad, for the game's menus."
 #define BUTTON_DESCRIPTION " for anything but Mega Man himself that reads it, such as the game's menus."
 
@@ -80,6 +81,10 @@ static const ControlInfo gControls[CONTROL_COUNT] = {
     [CONTROL_STRAFE_RIGHT] = {"strafe_right", "Strafe right", "Steps sideways (the d-pad in layout A).",
                               CONTROL_SET_FIELD, CONTROL_KIND_ACTION, ACTION_STRAFE_RIGHT,
                               {NO_BINDING, NO_BINDING, BUTTON(SDL_GAMEPAD_BUTTON_DPAD_RIGHT)}},
+    [CONTROL_DODGE_LEFT] = {"dodge_left", "Dodge left", DODGE_DESCRIPTION, CONTROL_SET_FIELD, CONTROL_KIND_DODGE,
+                            CONTROL_STRAFE_LEFT, {NO_BINDING, NO_BINDING, NO_BINDING}},
+    [CONTROL_DODGE_RIGHT] = {"dodge_right", "Dodge right", DODGE_DESCRIPTION, CONTROL_SET_FIELD,
+                             CONTROL_KIND_DODGE, CONTROL_STRAFE_RIGHT, {NO_BINDING, NO_BINDING, NO_BINDING}},
     [CONTROL_INTERACT] = {"interact", "Interact",
                           "Talks, checks and opens. A tap of the game's button (circle in layout A) with Mega Man "
                           "held still, so that it never starts him walking. Held with skates on, he skates, "

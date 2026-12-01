@@ -29,7 +29,9 @@ typedef struct {
     u8 unk1[0x7];
     u8 unk8[0x1C];
     u8 type;
-    u8 unk25[0x7];
+    u8 unk25[0x3];
+    u16 held;
+    u8 unk2A[0x2];
     u16 pressed;
     u8 unk2E[0xA];
     s8 right_x;

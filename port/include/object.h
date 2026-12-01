@@ -11,7 +11,8 @@
 
 typedef struct {
     s8 flags;
-    u8 unk1[0x2];
+    u8 state;
+    u8 unk2[0x1];
     u8 kind;
     u8 type;
     u8 unk5[0x1];
@@ -27,6 +28,17 @@ typedef struct {
 } WorldPosition;
 
 #define FIXED_WHOLE(value) (((s16 *)&(value))[1])
+
+/* ObjectHeader's flags and state: both have this for the object to be run each frame. */
+#define OBJECT_UPDATES 0x01
+/* ObjectHeader's state: the object survives a change of area, moved with it. */
+#define OBJECT_KEEP 0x08
+/* ObjectHeader's kind: its category, 0 to 3, by which the game selects objects for changes to whole pools. */
+#define OBJECT_CATEGORY 0x3
+/* ObjectHeader's kind: the object is run from the area's table of handlers rather than the common one. */
+#define OBJECT_AREA_HANDLERS 0x8
+
+#define OBJECTS60_COUNT 64
 
 typedef struct {
     ObjectHeader header;
@@ -44,12 +56,21 @@ typedef struct {
 
 typedef struct {
     Object object;
-    u8 unk64[0x56];
+    u8 unk64[0x54];
+    u16 unkB8;
     u8 unkBA[6];
-    u8 unkC0[0x58];
+    u8 unkC0[2];
+    u8 unkC2; /* with 0x80 or 0x40 set, func_800C3CB4 gives the player no stick */
+    u8 unkC3[0x4B];
+    u16 unk10E; /* guess: the controller's buttons that are held, as it is tested against `buttons` */
+    u8 unk110[0x8];
     s8 unk118[4];
     u16 buttons[16];
-    u8 unk13C[0x67];
+    u8 unk13C[0x51];
+    s8 unk18D;
+    u8 unk18E[0xE];
+    s16 unk19C; /* how many of the buster's shots are out */
+    u8 unk19E[0x5];
     s8 unk1A3;
     u8 unk1A4[0x10C];
     MATRIX bone_matrices[PLAYER_BONES];

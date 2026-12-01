@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "memory.h"
+#include "packet_areas.h"
 #include "precision.h"
 #include "scratchpad.h"
 
@@ -22,14 +23,21 @@
 #define TEXEL_U(word) ((word) & 0xFF)
 #define TEXEL_V(word) (((word) >> 8) & 0xFF)
 
-/* The packet at the same place as `packet` in the other display buffer's area of primitives, or NULL. */
+/*
+ * The packet at the same place as `packet` in the other display buffer's
+ * area of primitives, the game's or the port's (packet_areas.h), or NULL.
+ */
 static const u32 *TexelScroll_Twin(const u32 *packet) {
     const u32 (*areas)[2] = Memory_HostAddress(PRIMITIVE_AREAS);
+    const u32 *port_twin = PacketAreas_Twin(packet);
     u32 row = D_1F80000B;
     u32 address;
     u32 area_size;
     u32 offset;
 
+    if (port_twin != NULL) {
+        return port_twin;
+    }
     if (row >= PRIMITIVE_AREA_ROWS || !Memory_HasHostAddress(packet)) {
         return NULL;
     }

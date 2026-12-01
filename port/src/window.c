@@ -283,11 +283,15 @@ static void *Window_Monitor(void) {
     return SDL_GetPointerProperty(display, SDL_PROP_DISPLAY_WINDOWS_HMONITOR_POINTER, NULL);
 }
 
-/* How long the monitor the window is on shows each picture, in seconds, as SDL has it. */
-static double Window_RefreshPeriod(void) {
+double Window_RefreshRate(void) {
     const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(gWindow));
 
-    return 1.0 / (mode != NULL && mode->refresh_rate > 0 ? mode->refresh_rate : USUAL_REFRESH_RATE);
+    return mode != NULL && mode->refresh_rate > 0 ? mode->refresh_rate : USUAL_REFRESH_RATE;
+}
+
+/* How long the monitor the window is on shows each picture, in seconds. */
+static double Window_RefreshPeriod(void) {
+    return 1.0 / Window_RefreshRate();
 }
 
 /* The first of the monitor's vblanks after a time, from when one was and how far apart they are. */
@@ -359,4 +363,11 @@ void Window_PollWhileWaiting(void) {
     }
     Window_Present();
     gNextDrawSeconds = Window_NextDrawSeconds();
+}
+
+double Window_SecondsUntilDraw(void) {
+    if (gSettings.fps_cap == FPS_CAP_UNLIMITED) {
+        return 0;
+    }
+    return fmax(gNextDrawSeconds - Platform_Seconds(), 0);
 }

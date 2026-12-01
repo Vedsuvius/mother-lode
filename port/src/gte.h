@@ -91,11 +91,22 @@ void Gte_SetHorizontalScale(double scale);
  * Gpu_SetPreciseGeometry). The game leaves out the triangles NCLIP finds
  * facing away; on the whole pixels the GTE rounds their corners to, one
  * seen nearly edge on, at the outline of a model, can face either way and
- * flicker in and out from frame to frame, a sliver up to a pixel across.
- * So with precise geometry NCLIP finds which way a triangle faces as it is
- * drawn, where the GTE kept a record of all three corners.
+ * flicker in and out from frame to frame, a sliver up to a pixel across;
+ * near the camera, where the GTE saturates corners, a face can seem to
+ * face either way. So with precise geometry NCLIP finds which way a
+ * triangle faces as it is drawn, where the GTE kept a record of all three
+ * corners, exact or beyond its limits.
  */
 void Gte_SetPreciseGeometry(s32 precise_geometry);
+
+/*
+ * Whether depth cueing moves colours toward the far colour from now on, as
+ * on the PS1, or leaves them as they are. The game's only depth cueing is
+ * its fog, DPCS, which the ground of the ruins and of one other room, and
+ * the models drawn there, use to fade what is far off into darkness.
+ * Elsewhere the game hazes with palettes instead (haze.h).
+ */
+void Gte_SetFog(s32 fog);
 
 /*
  * The depth a position is projected at beyond the GTE's limits (see
@@ -103,15 +114,6 @@ void Gte_SetPreciseGeometry(s32 precise_geometry);
  * off the camera's plane if it is on it.
  */
 double Gte_DepthBeyond(double depth);
-
-/*
- * Between Gte_StartModel and Gte_EndModel, the positions the GTE projects
- * are the corners of one model, each model given the next number in its
- * records (see precision.h), so that its faces can hide each other by
- * depth (see renderer_opengl.c).
- */
-void Gte_StartModel(void);
-void Gte_EndModel(void);
 
 /*
  * While set, called with the record of each position the GTE projects, in
@@ -123,6 +125,13 @@ void Gte_WatchProjections(GteProjectionWatch watch);
 
 /* Runs a GTE command: the low 25 bits of a cop2 instruction. */
 void Gte_Execute(u32 command);
+
+/*
+ * Native code's own RTPS of a vertex in its own memory, by the matrix the
+ * GTE has: the record it keeps of the screen position, which is in SXY2,
+ * or NULL if it kept none.
+ */
+const PreciseVertex *Gte_ProjectVertex(const SVECTOR *vertex);
 
 /* The commands native code gives, as the game's cop2 instructions have them. */
 #define GTE_RT 0x0480012

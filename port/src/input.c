@@ -33,6 +33,10 @@
  * under a third of a second, and sometimes won't, for reasons of its own.
  */
 #define SKATE_START_VBLANKS_MOST 30
+/* How long a Dodge control's press waits for the game to look for a side hop: well over the few frames it takes. */
+#define DODGE_WAIT_VBLANKS 30
+/* Dodge Left and Dodge Right, which follow each other in Control. */
+#define DODGE_CONTROLS 2
 /*
  * The mouse turns the player by its moves themselves (mouse_look.c), and
  * pushes the right stick too: the game tilts the player only while the
@@ -136,6 +140,18 @@ static SDL_MouseButtonFlags gMouseButtonsIgnored;
 /* The mouse's moves since Input_TakeMouseMotion last took them, as the game read the controller. */
 static float gMouseMotionX;
 static float gMouseMotionY;
+/* The last reading's right stick is the mouse's push. */
+static s32 gMousePushesRightStick;
+/* A strafe is held by its own control at the last reading. */
+static s32 gStrafeHeld;
+/*
+ * The strafe the last press of a Dodge control left for the game's next
+ * look for a side hop, for how many vblanks more; and whether each Dodge
+ * control was held at the last reading, to tell a press.
+ */
+static Control gDodgeStrafe;
+static u32 gDodgeVblanksLeft;
+static s32 gDodgeHeld[DODGE_CONTROLS];
 /*
  * Interact held at the last reading, tapping its buttons until the game
  * reads them, and pressed so as to start the skates (Input_ReadInteract).
@@ -347,10 +363,15 @@ static void Input_ReadRightStick(float *x, float *y) {
     }
     gMouseMotionX += mouse_x;
     gMouseMotionY += mouse_y;
-    if (gMouseMotionX != 0.0f || gMouseMotionY != 0.0f) {
+    gMousePushesRightStick = gMouseMotionX != 0.0f || gMouseMotionY != 0.0f;
+    if (gMousePushesRightStick) {
         *x = Input_MouseAxis(gMouseMotionX);
         *y = Input_MouseAxis(gMouseMotionY);
     }
+}
+
+s32 Input_MousePushesRightStick(void) {
+    return gMousePushesRightStick;
 }
 
 /* The PS1 buttons a control presses while held. */
@@ -363,9 +384,45 @@ static u16 Input_ControlButtons(Control control) {
     case CONTROL_KIND_STICK:
     case CONTROL_KIND_WALK:
     case CONTROL_KIND_SKATE:
+    case CONTROL_KIND_DODGE:
         break;
     }
     return 0;
+}
+
+/*
+ * A dodge is the game's side hop, which Jump makes with a strafe held
+ * when the game looks for it, a few frames into the jump (player_input.c).
+ * Dodge Left and Dodge Right hold Jump, and a press of one leaves its
+ * strafe for the game to take as held when it next looks, however short
+ * the press, for DODGE_WAIT_VBLANKS at most. Then whether a strafe is held
+ * by its own control, rather than made by the game of the left stick
+ * pushed across.
+ */
+static void Input_ReadDodges(s32 *held) {
+    u32 i;
+
+    gDodgeVblanksLeft = gDodgeVblanksLeft > 0 ? gDodgeVblanksLeft - 1 : 0;
+    for (i = CONTROL_DODGE_LEFT; i < CONTROL_DODGE_LEFT + DODGE_CONTROLS; i++) {
+        if (held[i] && !gDodgeHeld[i - CONTROL_DODGE_LEFT]) {
+            gDodgeStrafe = Controls_Value(i);
+            gDodgeVblanksLeft = DODGE_WAIT_VBLANKS;
+        }
+        gDodgeHeld[i - CONTROL_DODGE_LEFT] = held[i];
+        held[CONTROL_JUMP] |= held[i];
+    }
+    gStrafeHeld = held[CONTROL_STRAFE_LEFT] || held[CONTROL_STRAFE_RIGHT];
+}
+
+s32 Input_StrafeHeld(void) {
+    return gStrafeHeld;
+}
+
+Control Input_TakeDodge(void) {
+    Control strafe = gDodgeVblanksLeft > 0 ? gDodgeStrafe : CONTROL_COUNT;
+
+    gDodgeVblanksLeft = 0;
+    return strafe;
 }
 
 /* Each reading's buttons, from the controls held for it; Interact has its own way (Input_ReadInteract). */
@@ -602,6 +659,7 @@ void Input_Read(InputState *state) {
     if (held[CONTROL_SKATE] && PlayerInput_ShoesSkateHere()) {
         held[CONTROL_WALK] = FALSE;
     }
+    Input_ReadDodges(held);
     Input_ReadButtons(state, held);
     Input_ReadSticks(state, held);
     Input_ReadInteract(&state->field, held[CONTROL_INTERACT], Input_InteractStartsSkates(keys, mouse_buttons));

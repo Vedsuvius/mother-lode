@@ -20,6 +20,7 @@
 #include "gl.h"
 #include "gpu.h"
 #include "gte.h"
+#include "haze.h"
 #include "interpolation.h"
 #include "menu.h"
 #include "menu_font.h"
@@ -348,7 +349,9 @@ void Video_VBlank(void) {
     Gpu_SetSupersampling(gSettings.supersampling);
     Gpu_SetBilinearFiltering(gSettings.bilinear_filtering);
     ModelDetail_SetFull(gSettings.full_detail_models);
-    DrawDistance_SetExtended(gSettings.extended_draw_distance);
+    Gte_SetFog(gSettings.fog);
+    Haze_Set(gSettings.haze);
+    DrawDistance_Set(gSettings.draw_distance, gSettings.fog, gSettings.haze);
     Interpolation_SetOn(gSettings.fps_cap != FPS_CAP_30);
     gVBlankSeconds = GameClock_Seconds();
     Video_ShowDisplay(gVBlankSeconds);

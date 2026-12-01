@@ -6,9 +6,6 @@
 #include "port.h"
 #include "spu.h"
 
-/* Physical addresses of the hardware registers. */
-#define IO_START 0x1F801000
-#define IO_END 0x1F802000
 /* The memory controller's timing settings; the port has nothing they change, so they are only kept. */
 #define MEMORY_CONTROL_START 0x1F801000
 #define MEMORY_CONTROL_END 0x1F801024
@@ -20,10 +17,6 @@
 #define HALFWORD_BITS 16
 
 static u32 gMemoryControl[(MEMORY_CONTROL_END - MEMORY_CONTROL_START) / sizeof(u32)];
-
-s32 Io_Contains(u32 address) {
-    return Memory_PhysicalAddress(address) - IO_START < IO_END - IO_START;
-}
 
 __attribute__((noreturn)) static void Io_Unknown(u32 address, u32 size) {
     Port_Fatal("%u-byte access to hardware register 0x%08X, which isn't in the port", size, address);

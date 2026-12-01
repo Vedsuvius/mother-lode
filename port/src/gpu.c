@@ -9,12 +9,14 @@
 #include <math.h>
 #include <stdlib.h>
 
+#include "ground_packets.h"
 #include "interpolation.h"
 #include "port.h"
 #include "precision.h"
 #include "renderer.h"
 #include "screen_motion.h"
 #include "texel_scroll.h"
+#include "vram_writes.h"
 #include "widescreen.h"
 
 /* A command's top byte. */
@@ -171,6 +173,8 @@ static s32 gShapeOffsetY;
 
 /* The renderer drawing now: in a development build, either, with video memory handed from one to the other. */
 static const Renderer *gRenderer = &gOpenGlRenderer;
+/* Whether the OpenGL renderer draws precise geometry (gpu.h). */
+static s32 gPreciseGeometry;
 #ifdef DEVELOPMENT
 static u16 gHandover[VRAM_HEIGHT][VRAM_WIDTH];
 #endif
@@ -186,6 +190,7 @@ void Gpu_Reset(void) {
     DrawState reset = {0};
 
     gDraw = reset;
+    VramWrites_SetDrawingArea(gDraw.area_left, gDraw.area_top, gDraw.area_right, gDraw.area_bottom);
     gGpuDisplay.enabled = FALSE;
 }
 
@@ -237,6 +242,35 @@ static GpuStyle Gpu_StateStyle(void) {
     return style;
 }
 
+/*
+ * The shade, each channel, that the ground's tile drawers give every corner
+ * of a face that looks away from the camera, drawing it nearly black to
+ * hide what is behind it (func_80033748 at 0x80034530, and the other three
+ * mesh drawers alike).
+ */
+#define BACK_FACE_SHADE 1
+
+/*
+ * Whether a polygon of the ground's is drawn in the ground's order among
+ * the ground (renderer.h): not a tile's face that looks away. The game's
+ * order puts such a face in front of the tile's nearer faces at some angles,
+ * as in Manda Ruins' roots, where it blacked out a wedge of each root, so
+ * it is placed by depth, as a thing, behind whatever of the ground is nearer.
+ */
+static s32 Gpu_InGroundOrder(const u32 *packet, const GpuVertex *vertices, u32 count) {
+    u32 i;
+
+    if (!GroundPackets_Holds(packet)) {
+        return FALSE;
+    }
+    for (i = 0; i < count; i++) {
+        if (vertices[i].r != BACK_FACE_SHADE || vertices[i].g != BACK_FACE_SHADE || vertices[i].b != BACK_FACE_SHADE) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 /* Whether the GTE projected each of a polygon's corners, which makes it part of a 3D scene. */
 static s32 Gpu_IsProjected(const GpuVertex *vertices, u32 count) {
     u32 i;
@@ -264,17 +298,35 @@ static void Gpu_ExtendAcross(const GpuPolygon *polygon, s32 *left, s32 *right) {
     }
 }
 
+/*
+ * Whether the GPU leaves a triangle out as wider or taller than it draws,
+ * by its corners' whole pixels. One the OpenGL renderer draws where it
+ * really is, in perspective, every corner projected and its exact place
+ * known, is kept: the whole pixels of a corner far off the screen are where
+ * the GTE saturated it, so a face reaching from the screen far past its
+ * edge lost one of its triangles, a gap where the background showed
+ * through. The renderer cuts such a triangle off near the camera.
+ */
+static s32 Gpu_TooLarge(const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2) {
+    GpuBounds bounds = Gpu_TriangleBounds(v0, v1, v2);
+    s32 in_perspective = gPreciseGeometry && gRenderer == &gOpenGlRenderer
+                      && v0->projected && v1->projected && v2->projected
+                      && v0->precise && v1->precise && v2->precise;
+
+    return !in_perspective
+        && (bounds.right - bounds.left > MAX_PRIMITIVE_WIDTH || bounds.bottom - bounds.top > MAX_PRIMITIVE_HEIGHT);
+}
+
 /* A triangle of a polygon, given as its vertices' indices. */
 static void Gpu_DrawTriangle(const GpuPolygon *polygon, u32 first, u32 second, u32 third) {
     const GpuVertex *v0 = &polygon->vertices[first];
     const GpuVertex *v1 = &polygon->vertices[second];
     const GpuVertex *v2 = &polygon->vertices[third];
-    GpuBounds bounds = Gpu_TriangleBounds(v0, v1, v2);
     const u32 corners[3] = {first, second, third};
     TexelsBefore texels_before;
     u32 i;
 
-    if (bounds.right - bounds.left > MAX_PRIMITIVE_WIDTH || bounds.bottom - bounds.top > MAX_PRIMITIVE_HEIGHT) {
+    if (Gpu_TooLarge(v0, v1, v2)) {
         return;
     }
     for (i = 0; i < 3; i++) {
@@ -337,28 +389,65 @@ static void Gpu_ShapeAcross(const u32 *command, s32 *left, s32 *right) {
 }
 
 /*
- * The extent across to squeeze a 2D polygon drawn among the world about: if
- * the game placed its corners about a point the GTE projected, as a glow's
- * are about its middle, that point, where the game had it; otherwise the
- * shape it is a piece of. A glow can be part of a ring, as each of the
- * lock-on reticle's four arcs is, so each arc closes in round the
- * reticle's middle, as the scene about it does, rather than keeping its
- * place and shrinking about its own.
+ * Whether a position the GTE projected is drawn from where the exact camera
+ * saw it (exact_camera.h): the world, and what is behind it, is; what is
+ * drawn in front of the world, such as a menu's models, has cameras of its
+ * own.
  */
-static void Gpu_SqueezedAcross(const u32 *command, const GpuPolygon *polygon, s32 *left, s32 *right) {
+static s32 Gpu_FromExactCamera(const PreciseVertex *precise) {
+    return precise->has_exact_camera_point && Widescreen_InWorldOrBehind();
+}
+
+/*
+ * How far, across and down, precise geometry draws a point the GTE
+ * projected from the whole pixel the GTE gave the game for it. The game
+ * places some corners on the screen about such a point, as a glow's are
+ * about a shot, in whole pixels: moved by this, they keep their place about
+ * the point as it is drawn, rather than stepping against it as it moves a
+ * fraction of a pixel at a time. FALSE, leaving `shift` as it was, if the
+ * point's exact position isn't known.
+ */
+static s32 Gpu_AboutShift(const PreciseVertex *about, float shift[2]) {
+    const ScreenPoint *point;
+
+    if (!about->exact) {
+        return FALSE;
+    }
+    point = Gpu_FromExactCamera(about) ? &about->exact_camera_point : &about->point;
+    shift[0] = point->x - Gpu_SignExtend11(about->word);
+    shift[1] = point->y - Gpu_SignExtend11(about->word >> 16);
+    return TRUE;
+}
+
+/*
+ * Has a 2D polygon drawn among the world squeezed for widescreen: about the
+ * point the GTE projected that the game placed its corners about, if it
+ * did, as a glow's are about its middle, where precise geometry draws it;
+ * otherwise across the shape it is a piece of. A glow can be part of a
+ * ring, as each of the lock-on reticle's four arcs is, so each arc closes
+ * in round the reticle's middle, as the scene about it does, rather than
+ * keeping its place and shrinking about its own.
+ */
+static void Gpu_SqueezeAmongScene(const u32 *command, GpuPolygon *polygon) {
     s32 shape_across;
     s32 shape_down;
     const PreciseVertex *about = ScreenMotion_About(command + 1, &shape_across, &shape_down);
+    float shift[2] = {0.0f, 0.0f};
+    float middle;
+    s32 left;
+    s32 right;
 
     if (about == NULL) {
-        *left = polygon->vertices[0].x;
-        *right = *left;
-        Gpu_ExtendAcross(polygon, left, right);
-        Gpu_ShapeAcross(command, left, right);
+        left = polygon->vertices[0].x;
+        right = left;
+        Gpu_ExtendAcross(polygon, &left, &right);
+        Gpu_ShapeAcross(command, &left, &right);
+        Widescreen_SqueezeAmongScene(&polygon->style, left, right);
         return;
     }
-    *left = Gpu_SignExtend11(about->word) + gDraw.offset_x;
-    *right = *left;
+    Gpu_AboutShift(about, shift);
+    middle = Gpu_SignExtend11(about->word) + gDraw.offset_x + shift[0];
+    Widescreen_SqueezeAmongScene(&polygon->style, middle, middle);
 }
 
 /* The value `step` steps of `steps` along from `from` to `to`, to the nearest whole number. */
@@ -409,16 +498,6 @@ static void Gpu_SetPosition(GpuVertex *vertex, u32 word) {
     vertex->y = Gpu_SignExtend11(word >> 16) + gDraw.offset_y;
 }
 
-/*
- * Whether a position the GTE projected is drawn from where the exact camera
- * saw it (exact_camera.h): the world, and what is behind it, is; what is
- * drawn in front of the world, such as a menu's models, has cameras of its
- * own.
- */
-static s32 Gpu_FromExactCamera(const PreciseVertex *precise) {
-    return precise->has_exact_camera_point && Widescreen_InWorldOrBehind();
-}
-
 /* How a vertex placed on the screen moves between frames: as a record beside its position word has it, if any. */
 static CornerMotion Gpu_ScreenMotion(const u32 *word) {
     CornerMotion motion = {0};
@@ -434,10 +513,11 @@ static CornerMotion Gpu_ScreenMotion(const u32 *word) {
 
 /*
  * Where the GTE really put a polygon's vertex, or would have but for its
- * limits, from the record beside its position word, if there is one, and
- * how it moves between frames: as its record has it, or as screen_motion.h
- * has it, if the port placed it itself or the game placed it about a
- * projected point.
+ * limits, from the record beside its position word, if there is one, or
+ * where it is about the point the game placed it about, as that point is
+ * drawn (Gpu_AboutShift); and how it moves between frames: as its record
+ * has it, or as screen_motion.h has it, if the port placed it itself or the
+ * game placed it about a projected point.
  */
 static void Gpu_SetPrecisePosition(GpuVertex *vertex, CornerMotion *motion, const u32 *word) {
     const PreciseVertex *precise = Precision_InMemory(word);
@@ -446,14 +526,20 @@ static void Gpu_SetPrecisePosition(GpuVertex *vertex, CornerMotion *motion, cons
     s32 shape_down;
     s32 from_exact_camera;
     const ScreenPoint *point;
+    float shift[2];
 
     vertex->projected = precise != NULL;
     vertex->precise = vertex->projected && (precise->exact || precise->beyond);
-    vertex->model = vertex->projected ? precise->model : 0;
+    vertex->on_surface = vertex->projected && precise->on_surface;
     about = ScreenMotion_About(word, &shape_across, &shape_down);
     if (!vertex->projected) {
         *motion = about != NULL ? Interpolation_MotionAbout(about, Gpu_FromExactCamera(about), shape_across, shape_down)
                                 : Gpu_ScreenMotion(word);
+        if (about != NULL && Gpu_AboutShift(about, shift)) {
+            vertex->precise = TRUE;
+            vertex->precise_x = vertex->x + shift[0];
+            vertex->precise_y = vertex->y + shift[1];
+        }
         return;
     }
     from_exact_camera = Gpu_FromExactCamera(precise);
@@ -533,14 +619,14 @@ static void Gpu_RunPolygon(const u32 *words) {
     style->dithered = (gDraw.draw_mode & DRAW_MODE_DITHER)
                    && ((command & PRIMITIVE_GOURAUD) || (style->textured && !style->raw_texture));
     Gpu_SetClut(style, clut);
+    style->of_ground = Gpu_InGroundOrder(start, vertices, polygon.vertex_count);
     if (Gpu_IsProjected(vertices, polygon.vertex_count)) {
         Widescreen_NoteProjected();
         Widescreen_SqueezeProjected(style);
     } else if (Gpu_ShowsPicture(style)) {
         Widescreen_NotePicture(style->page_x, style->page_y);
     } else if (Widescreen_AmongScene()) {
-        Gpu_SqueezedAcross(start, &polygon, &left, &right);
-        Widescreen_SqueezeAmongScene(style, left, right);
+        Gpu_SqueezeAmongScene(start, &polygon);
     } else {
         left = vertices[0].x;
         right = left;
@@ -736,10 +822,13 @@ static void Gpu_RunCommand(const u32 *words, u32 length) {
     u32 command = words[0] >> 24;
 
     if (command >= COMMAND_POLYGONS_START && command < COMMAND_LINES_START) {
+        VramWrites_NoteDrawing();
         Gpu_RunPolygon(words);
     } else if (command >= COMMAND_LINES_START && command < COMMAND_RECTANGLES_START) {
+        VramWrites_NoteDrawing();
         Gpu_RunLine(words, words + length);
     } else if (command >= COMMAND_RECTANGLES_START && command < COMMAND_MOVE_IMAGE_START) {
+        VramWrites_NoteDrawing();
         Gpu_RunRectangle(words);
     } else if (command >= COMMAND_MOVE_IMAGE_START && command < COMMAND_LOAD_IMAGE_START) {
         Gpu_MoveImage(words[1] & 0xFFFF, words[1] >> 16, words[3] & 0xFFFF, words[3] >> 16,
@@ -764,11 +853,13 @@ static void Gpu_RunCommand(const u32 *words, u32 length) {
             gDraw.area_left = Gpu_AreaX(words[0]);
             gDraw.area_top = Gpu_AreaY(words[0]);
             Gpu_AreaCornerBefore(words, &gDraw.area_before.left, &gDraw.area_before.top);
+            VramWrites_SetDrawingArea(gDraw.area_left, gDraw.area_top, gDraw.area_right, gDraw.area_bottom);
             break;
         case COMMAND_DRAWING_AREA_BOTTOM_RIGHT:
             gDraw.area_right = Gpu_AreaX(words[0]);
             gDraw.area_bottom = Gpu_AreaY(words[0]);
             Gpu_AreaCornerBefore(words, &gDraw.area_before.right, &gDraw.area_before.bottom);
+            VramWrites_SetDrawingArea(gDraw.area_left, gDraw.area_top, gDraw.area_right, gDraw.area_bottom);
             break;
         case COMMAND_DRAWING_OFFSET:
             gDraw.offset_x = Gpu_SignExtend11(words[0]);
@@ -1011,12 +1102,14 @@ void Gpu_Fill(s32 x, s32 y, s32 width, s32 height, u32 color) {
     y &= VRAM_HEIGHT - 1;
     width = ((width & (VRAM_WIDTH - 1)) + FILL_ALIGNMENT - 1) & ~(FILL_ALIGNMENT - 1);
     height &= VRAM_HEIGHT - 1;
+    VramWrites_Note(x, y, width, height);
     Widescreen_NoteFill(x, y, width, height);
     Interpolation_KeepFill(x, y, width, height, Gpu_Color15(color));
     gRenderer->fill(x, y, width, height, Gpu_Color15(color));
 }
 
 void Gpu_LoadImage(s32 x, s32 y, s32 width, s32 height, const u16 *pixels) {
+    VramWrites_Note(x, y, width, height);
     Widescreen_NoteLoad(x, y);
     Interpolation_NoteTransfer(x, y, width, height);
     gRenderer->load_image(x, y, width, height, pixels);
@@ -1027,6 +1120,7 @@ void Gpu_StoreImage(s32 x, s32 y, s32 width, s32 height, u16 *pixels) {
 }
 
 void Gpu_MoveImage(s32 from_x, s32 from_y, s32 width, s32 height, s32 x, s32 y) {
+    VramWrites_Note(x, y, width, height);
     Widescreen_NoteMove(from_x, from_y, width, height, x, y);
     Interpolation_NoteTransfer(x, y, width, height);
     gRenderer->move_image(from_x, from_y, width, height, x, y, gDraw.set_mask, gDraw.check_mask);
@@ -1041,6 +1135,7 @@ void Gpu_SetTrueColor(s32 true_color) {
 }
 
 void Gpu_SetPreciseGeometry(s32 precise_geometry) {
+    gPreciseGeometry = precise_geometry;
     OpenGlRenderer_SetPreciseGeometry(precise_geometry);
 }
 

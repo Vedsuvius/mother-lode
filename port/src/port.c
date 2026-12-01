@@ -1,5 +1,6 @@
 #include "port.h"
 
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,8 +67,27 @@ void Port_Poll(void) {
     Window_Poll();
 }
 
+/*
+ * Sleeps until the clock next brings something: an interrupt, or the
+ * window's next picture. Spinning instead kept one of the host's cores busy
+ * for nearly all of each frame. With nothing to wait for, as with an
+ * unlimited fps cap, whose pictures are wanted every time the game waits, it
+ * only gives other programs a moment. SDL_DelayPrecise sleeps most of the
+ * time and spins the last fraction of a millisecond, so interrupts still
+ * come on time.
+ */
+static void Port_SleepUntilDue(void) {
+    double seconds = fmin(Interrupts_SecondsUntilDue(), Window_SecondsUntilDraw());
+
+    if (seconds > 0) {
+        SDL_DelayPrecise((Uint64)(seconds * SDL_NS_PER_SECOND));
+    } else {
+        Platform_Yield();
+    }
+}
+
 void Port_Wait(void) {
     Interrupts_Poll();
     Window_PollWhileWaiting();
-    Platform_Yield();
+    Port_SleepUntilDue();
 }

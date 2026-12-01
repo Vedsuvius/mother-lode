@@ -1,5 +1,7 @@
 #include "interrupts.h"
 
+#include <math.h>
+
 #include "cpu.h"
 #include "game_clock.h"
 #include "kernel_memory.h"
@@ -118,4 +120,29 @@ void Interrupts_Poll(void) {
             Interrupts_Raise(interrupt);
         }
     }
+}
+
+double Interrupts_SecondsUntilDue(void) {
+    double now;
+    double soonest = INFINITY;
+    s32 i;
+
+    if (!gEnabled || gHandling) {
+        return 0;
+    }
+    now = GameClock_Seconds();
+    for (i = 0; i < INTERRUPT_SOURCE_COUNT; i++) {
+        const Interrupt *interrupt = &gInterrupts[i];
+
+        if (interrupt->handler == NULL) {
+            continue;
+        }
+        if (interrupt->requested) {
+            return 0;
+        }
+        if (interrupt->timed) {
+            soonest = fmin(soonest, interrupt->next_due - now);
+        }
+    }
+    return fmax(soonest, 0);
 }

@@ -64,10 +64,15 @@ control and rebinds it, for the keyboard, the mouse and the controller.
 - **Steadier, cleaner drawing**: polygons no longer wobble or snap to whole
   pixels, colours keep 8 bits a channel without dithering, and textures can
   be filtered.
-- **Full-detail models and a longer draw distance**: full character detail at max distance, and the world drawn out to the fog.
-- **Mouse look**, and controls that rebind freely.
-- **Fast loading.**
+- **Full-detail models and a longer draw distance**: full character detail at max distance, and the world drawn as far as you choose, up to the whole of most areas.
+- **Mouse look**, and controls that rebind freely, with keys of their own
+  for dodging left and right.
+- **Fast loading**, and a setting to skip the opening.
 - **Saves as files**, rather than the memory card system.
+- **Optional extras**: a crosshair dot where your shots go, crystals and
+  refills that stay longer before they vanish, and shadows under them.
+- **Quit to title**: Quit asks whether to go back to the title screen or
+  close the game.
 
 Settings, saves and captures are kept in `%APPDATA%\motherlode` on
 Windows and `~/.local/share/motherlode` on Linux.
@@ -83,7 +88,7 @@ you were doing. If the port stops with a message, include the message.
 
 ## How it works
 
-The port runs the game's code from your disc on a MIPS interpreter, with some routines replaced by native code for speed and for the port's enhancements. The PS1's hardware and Sony's libraries are replaced with native code: an OpenGL renderer, and SDL for the window, sound and input. [docs/building.md](docs/building.md) says how to build it.
+The port runs the game's code from your disc, compiling it to x86-64 machine code as it runs where it can and interpreting the rest, with some routines replaced by native code for the port's enhancements. The PS1's hardware and Sony's libraries are replaced with native code: an OpenGL renderer, and SDL for the window, sound and input. [docs/building.md](docs/building.md) says how to build it.
 
 ## Licence
 

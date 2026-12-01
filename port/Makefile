@@ -6,6 +6,7 @@
 #   make -C port DEVELOPMENT=1    build either or both for development, in port/build/development
 #   make -C port release          build port/build/motherlode-<version>-windows.zip, to give to players,
 #                                 with libusb's source beside it
+#   make -C port test             build and run the recompiler's test, for Linux and for Windows
 #   make -C port clean
 #
 # The Linux release, an AppImage, is built with Docker (see appimage/Dockerfile).
@@ -19,7 +20,7 @@ PYTHON := python3
 # the folder the player's files are kept in.
 TITLE   := Mother Lode
 NAME    := motherlode
-VERSION := 0.1.0
+VERSION := 0.2.0
 
 # A development build also has the software renderer, and F2 to switch to
 # it, to compare the two, and its window's title says how the GPU is
@@ -59,6 +60,11 @@ CFLAGS   += -fwrapv -fno-strict-aliasing
 # __ptr32: pointers kept in game memory stay 32 bits (GAME_POINTER, in
 # common.h), so the game's structures keep their PS1 layout.
 CFLAGS   += -fms-extensions
+# Optimised across files when linked, so that the small functions of other
+# files the interpreter calls for every instruction it runs are inlined: that
+# takes about a quarter off the time the game's work takes.
+LTO      := -flto
+CFLAGS   += $(LTO)
 
 # SDL3 opens the window and reads the controllers and plays the sound. Linux
 # has it as a package. For Windows it is downloaded on first use, in the
@@ -99,13 +105,15 @@ CPPFLAGS      += -isystem $(CHDR)/include
 # so that started with a double click it opens no console beside its window.
 WINDOWS_CC      := clang --target=x86_64-w64-mingw32
 WINDOWS_CFLAGS  := -isystem $(SDL_WINDOWS)/include
-WINDOWS_LDFLAGS := -fuse-ld=lld -mwindows
+WINDOWS_LDFLAGS := $(LTO) -fuse-ld=lld -mwindows
 # DXGI tells when the monitor's vblanks are (platform_windows.c).
 WINDOWS_LDLIBS  := -L$(SDL_WINDOWS)/lib -lSDL3 -ldxgi -luuid
 # Compiles the Windows program's resources: its icon and its properties.
 WINDOWS_RC      := x86_64-w64-mingw32-windres
 
 LINUX_CC     := clang
+# LLVM's linker, which reads the files LTO compiles, as the system's may not.
+LINUX_LDFLAGS := $(LTO) -fuse-ld=lld
 # Expanded only when used, so that a Windows build doesn't need SDL's Linux package.
 LINUX_CFLAGS  = $(shell pkg-config --cflags sdl3)
 LINUX_LDLIBS  = $(shell pkg-config --libs sdl3) -lm
@@ -114,6 +122,17 @@ WINDOWS_OBJECTS := $(WINDOWS_SOURCES:%.c=$(BUILD)/windows/%.o) $(BUILD)/windows/
                    $(BUILD)/windows/resources.o $(CHDR_SOURCES:%.c=$(BUILD)/windows/libchdr/%.o)
 LINUX_OBJECTS   := $(LINUX_SOURCES:%.c=$(BUILD)/linux/%.o) $(BUILD)/linux/symbols_main.o \
                    $(CHDR_SOURCES:%.c=$(BUILD)/linux/libchdr/%.o)
+
+# The recompiler's test, which checks it against the interpreter (tests/recompiler_test.c): the
+# interpreter, the recompiler and what they call, with stand-ins of its own for the GTE and the
+# hardware registers. It runs on both platforms, whose calling conventions differ, the Windows one
+# from WSL.
+TEST_SOURCES         := tests/recompiler_test.c src/bridge.c src/code_blocks.c src/cpu.c src/instruction.c \
+                        src/memory.c src/native.c src/precision.c src/recompiler.c src/x86.c
+WINDOWS_TEST         := $(BUILD)/windows/recompiler_test.exe
+LINUX_TEST           := $(BUILD)/linux/recompiler_test
+WINDOWS_TEST_OBJECTS := $(TEST_SOURCES:%.c=$(BUILD)/windows/%.o) $(BUILD)/windows/src/platform_windows.o
+LINUX_TEST_OBJECTS   := $(TEST_SOURCES:%.c=$(BUILD)/linux/%.o) $(BUILD)/linux/src/platform_linux.o
 
 # What the Windows release holds: the build, how to play it, and the licences
 # of the port and everything built into it. zstd and miniz come inside libchdr without
@@ -135,7 +154,7 @@ RELEASE_LICENSES := $(NAME).txt=../LICENSE \
                     miniz.txt=release/licenses/miniz.txt \
                     PixelOperator.txt=fonts/PixelOperator-LICENSE.txt
 
-.PHONY: all windows linux release clean
+.PHONY: all windows linux release test clean
 .DELETE_ON_ERROR:
 
 all: windows linux
@@ -145,6 +164,16 @@ windows: $(BUILD)/windows/$(NAME).exe $(BUILD)/windows/SDL3.dll $(BUILD)/windows
 linux: $(BUILD)/linux/$(NAME)
 
 release: $(RELEASE_ZIP) $(RELEASE_LIBUSB_SOURCE)
+
+test: $(LINUX_TEST) $(WINDOWS_TEST)
+	$(LINUX_TEST)
+	$(WINDOWS_TEST)
+
+$(WINDOWS_TEST): $(WINDOWS_TEST_OBJECTS)
+	$(WINDOWS_CC) $(LTO) -fuse-ld=lld -o $@ $^ -ldxgi -luuid
+
+$(LINUX_TEST): $(LINUX_TEST_OBJECTS)
+	$(LINUX_CC) $(LINUX_LDFLAGS) -o $@ $^
 
 # The folder is made afresh, so that the zip holds nothing an older release had.
 $(RELEASE_ZIP): $(RELEASE_PROGRAM) release/README.txt ../LICENSE $(wildcard release/licenses/*)
@@ -220,7 +249,7 @@ $(CHDR):
 $(CHDR_FILES): | $(CHDR)
 
 $(BUILD)/linux/$(NAME): $(LINUX_OBJECTS)
-	$(LINUX_CC) -o $@ $^ $(LINUX_LDLIBS)
+	$(LINUX_CC) $(LINUX_LDFLAGS) -o $@ $^ $(LINUX_LDLIBS)
 
 $(BUILD)/linux/%.o: %.c | $(CHDR) $(PRODUCT_HEADER)
 	@mkdir -p $(@D)
@@ -241,4 +270,4 @@ $(SYMBOL_TABLE): ../config/symbols.main.txt ../tools/generate_port_symbols.py
 clean:
 	rm -rf $(BUILD)
 
--include $(WINDOWS_OBJECTS:.o=.d) $(LINUX_OBJECTS:.o=.d)
+-include $(WINDOWS_OBJECTS:.o=.d) $(LINUX_OBJECTS:.o=.d) $(WINDOWS_TEST_OBJECTS:.o=.d) $(LINUX_TEST_OBJECTS:.o=.d)

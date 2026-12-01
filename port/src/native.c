@@ -1,6 +1,7 @@
 #include "native.h"
 
 #include "checksum.h"
+#include "code_blocks.h"
 #include "memory.h"
 #include "port.h"
 
@@ -31,6 +32,11 @@ static u32 Native_Index(u32 address) {
 
 void Native_Register(u32 address, NativeFunction function) {
     gNativeFunctions[Native_Index(address)] = function;
+    CodeBlocks_NoteNative(address);
+}
+
+s32 Native_IsRegistered(u32 address) {
+    return Memory_IsRam(address) && gNativeFunctions[Native_Index(address)] != NULL;
 }
 
 void Native_RegisterInOverlay(u32 address, NativeFunction function, OverlayCode code) {

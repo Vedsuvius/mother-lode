@@ -29,6 +29,9 @@ typedef u32 (*NativeFunction)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintpt
 
 void Native_Register(u32 address, NativeFunction function);
 
+/* Whether a native function is registered at an address, whether or not the code it replaces is there now. */
+s32 Native_IsRegistered(u32 address);
+
 /*
  * How an overlay's function starts: the 32-bit FNV-1a checksum of its first
  * `length` instructions, as little-endian bytes. It tells which overlay is

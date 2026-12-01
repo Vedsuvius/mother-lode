@@ -20,8 +20,12 @@ static const OverlayCode gTestMoveCode = {4, 0x27DEC245};
 /* The queries' bit for the player's kind of object: what stops him stops the camera. */
 #define PLAYER_OBJECTS 0x1
 
-/* The game's queries take a place by its address, which has to be in the PS1's RAM. */
+/* The queries' bit for gObjects10's kind of object, which the buster's shots are. */
+#define SHOT_OBJECTS 0x4
+
+/* The game's queries take places by their addresses, which have to be in the PS1's RAM. */
 #define gQueryPlace (*(WorldPosition *)KERNEL_COLLISION_PLACE)
+#define gQueryFrom (*(WorldPosition *)KERNEL_COLLISION_FROM)
 
 /* The part of the scratchpad the queries work in, which the game's code around them may be using. */
 typedef struct {
@@ -44,6 +48,17 @@ s32 Collision_IsShut(const WorldPosition *place) {
 
     gQueryPlace = *place;
     result = ((MoveQuery)(uintptr_t)TEST_MOVE)(&gQueryPlace, &gQueryPlace, NULL, PLAYER_OBJECTS);
+    gQueryWork = kept;
+    return (result & MOVE_STOPPED) != 0;
+}
+
+s32 Collision_StopsShot(const WorldPosition *from, const WorldPosition *to) {
+    QueryWork kept = gQueryWork;
+    u32 result;
+
+    gQueryFrom = *from;
+    gQueryPlace = *to;
+    result = ((MoveQuery)(uintptr_t)TEST_MOVE)(&gQueryPlace, &gQueryFrom, NULL, SHOT_OBJECTS);
     gQueryWork = kept;
     return (result & MOVE_STOPPED) != 0;
 }

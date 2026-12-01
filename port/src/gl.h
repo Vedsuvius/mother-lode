@@ -68,6 +68,7 @@
     X(PFNGLTEXIMAGE2DPROC, TexImage2D)                         \
     X(PFNGLTEXPARAMETERIPROC, TexParameteri)                   \
     X(PFNGLTEXSUBIMAGE2DPROC, TexSubImage2D)                   \
+    X(PFNGLUNIFORM1FPROC, Uniform1f)                           \
     X(PFNGLUNIFORM1IPROC, Uniform1i)                           \
     X(PFNGLUNIFORM1IVPROC, Uniform1iv)                         \
     X(PFNGLUNIFORM2IPROC, Uniform2i)                           \
