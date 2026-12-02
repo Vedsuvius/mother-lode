@@ -81,6 +81,17 @@ Windows and `~/.local/share/motherlode` on Linux.
 
 This is an early release and has not been tested in a 100% completion runthrough. Small visual glitches remain, mostly where the increased resolution or framerates take effect, in addition to some possible control related issues.
 
+
+- Some effects have jitter (shadows in some situations, explosion effects while in motion), as well as some skyboxes
+- Some cases where the screen squishes while opening the menu for a couple frames
+- Flickering legs on shield enemies
+- Shadows create a hole in terrain in some situations
+- Some texture warping still present in some spots
+- Skip intro still plays about a second of the intro before skipping
+- Rendering while viewing certain sections of Calbania is unintentionally capped at 30fps
+- Larger maps may render voids in the terrain when turning rapidly with KBM
+- Some models may distort at high FPS
+
 ## Reporting a problem
 
 Press F12 where it happens; the port saves a capture. Attach that folder's `picture.png`, and say what
