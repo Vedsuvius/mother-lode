@@ -89,6 +89,7 @@ This is an early release and has not been tested in a 100% completion runthrough
 - Some texture warping still present in some spots
 - Skip intro still plays about a second of the intro before skipping
 - Some models may distort at high FPS
+- Cutscenes may have visual issues at high FPS, widescreen, etc. Game issues are being tackled before cutscenes.
 
 ## Reporting a problem
 
