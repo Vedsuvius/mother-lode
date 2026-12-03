@@ -28,6 +28,7 @@
 
 #include "gl.h"
 #include "gpu.h"
+#include "gte.h"
 #include "port.h"
 
 /* How many vertices a batch holds: a frame's primitives usually take one or a few. */
@@ -53,10 +54,29 @@
 #define VERTEX_RAW_TEXTURE 0x2
 #define VERTEX_DITHERED 0x4
 #define VERTEX_SET_MASK 0x8
-#define VERTEX_EXPANDED 0x10 /* its triangle is drawn bigger than it is (see EXPANSION) */
+/* Its triangle is to be drawn bigger than it is (see EXPANSION); the geometry shader clears it if it can't be. */
+#define VERTEX_EXPANDED 0x10
 #define VERTEX_FILTERED 0x20 /* its triangle's texels are filtered bilinearly */
 #define VERTEX_RECTANGLE 0x40 /* it is a rectangle's, whose texels are kept to those it spans (see InTexelRange) */
 #define VERTEX_IN_PERSPECTIVE 0x80 /* its triangle is drawn in perspective, and cut off near the camera */
+
+/*
+ * How a flat primitive's vertices say it is blended (see BLENDED_BY_VERTEX):
+ * not at all, or 1 more than its semi-transparency mode.
+ */
+#define BLEND_NONE 0
+#define BLEND_FIRST_MODE 1
+
+/*
+ * How a vertex's `motion` has the vertex shader move it: not at all, as
+ * every vertex drawn as it is given; or, a kept triangle's (see
+ * KeptVertex), as cameras in the world see its places there, between its
+ * places in a view, or straight across the screen.
+ */
+#define MOTION_NONE 0
+#define MOTION_IN_WORLD 1
+#define MOTION_IN_VIEW 2
+#define MOTION_ON_SCREEN 3
 
 /*
  * How far, in the PS1's pixels, each edge of a solid triangle of a model in
@@ -67,7 +87,8 @@
  * they show. Moving the edges on both sides out closes them, and makes
  * models a little bigger, by less than the PS1 moves corners rounding them.
  * Semi-transparent triangles keep their size, as where they overlapped they
- * would be blended twice.
+ * would be blended twice. The geometry shader moves them, which sees a
+ * triangle's three corners together.
  */
 #define EXPANSION 0.3f
 /* How far a corner can move, in EXPANSIONs: a sharp corner's edges meet far out, which would lengthen a spike. */
@@ -85,8 +106,9 @@
 /*
  * Which texels a batch draws. A semi-transparent textured primitive is only
  * semi-transparent where its texels have the mask bit set, and OpenGL
- * blends all of a draw or none of it, so such a primitive is drawn twice:
- * its other texels without blending, then those with it.
+ * blends all of a draw or none of it, so such a primitive of the world, or
+ * one that subtracts, is drawn twice: its other texels without blending,
+ * then those with it. A flat one is drawn once (see BLENDED_BY_VERTEX).
  */
 #define TEXELS_ALL 0
 #define TEXELS_OPAQUE 1
@@ -172,6 +194,7 @@ typedef struct OpenGlVertex {
     u8 color[3];
     u8 texture_depth;
     u8 flags;
+    u8 blend; /* BLEND_NONE, or BLEND_FIRST_MODE more than a semi-transparency mode (see BLENDED_BY_VERTEX) */
     /*
      * An expanded or filtered triangle's texels, or a rectangle's: the least
      * u and v of its corners, then the most, which for a rectangle can be
@@ -198,7 +221,32 @@ static const VertexInput gVertexInputs[] = {
     {"color", 3, GL_UNSIGNED_BYTE, FALSE, offsetof(OpenGlVertex, color)},
     {"texture_depth", 1, GL_UNSIGNED_BYTE, TRUE, offsetof(OpenGlVertex, texture_depth)},
     {"flags", 1, GL_UNSIGNED_BYTE, TRUE, offsetof(OpenGlVertex, flags)},
+    {"blend", 1, GL_UNSIGNED_BYTE, TRUE, offsetof(OpenGlVertex, blend)},
     {"texel_range", 4, GL_UNSIGNED_SHORT, TRUE, offsetof(OpenGlVertex, texel_range)},
+};
+
+/*
+ * A vertex of a triangle kept on the GPU (Renderer.keep_triangle): the
+ * vertex as its frame drew it, and how the vertex shader moves it for a
+ * moment between that frame and the one before (see KeptCorner). A
+ * triangle scaled across for widescreen moves across by as much less. One
+ * that moves on the screen has how far across and down it was drawn in the
+ * frame before, from where it is drawn, as place_before's first two.
+ */
+typedef struct KeptVertex {
+    OpenGlVertex vertex;
+    float place_now[3];
+    float place_before[3];
+    float screen_scale[2];
+    u8 motion; /* MOTION_IN_WORLD, MOTION_IN_VIEW or MOTION_ON_SCREEN */
+} KeptVertex;
+
+/* What a kept vertex has besides a vertex's own inputs, which every other vertex leaves at 0: MOTION_NONE. */
+static const VertexInput gMotionInputs[] = {
+    {"place_now", 3, GL_FLOAT, FALSE, offsetof(KeptVertex, place_now)},
+    {"place_before", 3, GL_FLOAT, FALSE, offsetof(KeptVertex, place_before)},
+    {"screen_scale", 2, GL_FLOAT, FALSE, offsetof(KeptVertex, screen_scale)},
+    {"motion", 1, GL_UNSIGNED_BYTE, TRUE, offsetof(KeptVertex, motion)},
 };
 
 /* A semi-transparency mode: the front pixel and the back one, each times a factor, added or subtracted. */
@@ -209,11 +257,28 @@ typedef struct BlendMode {
     float constant; /* GL_CONSTANT_COLOR's value */
 } BlendMode;
 
+/*
+ * A batch's blending in place of a semi-transparency mode: each pixel says
+ * itself how much of the one behind it stays, as the fragment shader's
+ * second output, and comes already times its own share. Flat primitives,
+ * which the PS1's order alone places, are all blended so, each as its
+ * vertices' `blend` says, an opaque one keeping nothing of what is behind:
+ * opaque and semi-transparent ones then share a batch, and a textured one
+ * is drawn once, its texels without the mask bit keeping nothing either.
+ * Drawn each as OpenGL blends, a snowfall's flakes or a screen of text took
+ * two batches a primitive, some thousand of a frame's. A mode that
+ * subtracts can't leave an opaque texel as it is, and the world's
+ * semi-transparent primitives leave the depth as it was, which a batch
+ * does for all of itself or none: those keep OpenGL's blending.
+ */
+#define BLENDED_BY_VERTEX 4
+
 static const BlendMode gBlendModes[] = {
     [SEMI_HALF] = {GL_FUNC_ADD, GL_CONSTANT_COLOR, GL_CONSTANT_COLOR, 0.5f},
     [SEMI_ADD] = {GL_FUNC_ADD, GL_ONE, GL_ONE, 0.0f},
     [SEMI_SUBTRACT] = {GL_FUNC_REVERSE_SUBTRACT, GL_ONE, GL_ONE, 0.0f},
     [SEMI_QUARTER] = {GL_FUNC_ADD, GL_CONSTANT_COLOR, GL_ONE, 0.25f},
+    [BLENDED_BY_VERTEX] = {GL_FUNC_ADD, GL_ONE, GL_SRC1_COLOR, 0.0f},
 };
 
 /* A rectangle of video memory, its right and bottom exclusive. */
@@ -249,34 +314,56 @@ typedef enum Placement {
  */
 typedef struct BatchState {
     s32 blended;
-    u32 semi_mode; /* 0 if not blended */
+    u32 semi_mode; /* 0 if not blended; BLENDED_BY_VERTEX for flat primitives */
     s32 texels_drawn;
     VramRect area; /* in pixels of the scaled video memory */
     Placement placement;
 } BatchState;
 
-/* A step across and down the screen, in the PS1's pixels. */
-typedef struct ScreenVector {
-    float x;
-    float y;
-} ScreenVector;
-
 /* No part of video memory: whatever is added to it with MIN and MAX is what it becomes. */
 static const VramRect gNothing = {VRAM_WIDTH, VRAM_HEIGHT, 0, 0};
 
+/* What the vertex shader hands on of a corner, and the geometry shader of a triangle's to the fragment shader. */
+#define GLSL_CORNER_FIELDS                \
+    "    vec2 texel;\n"                   \
+    "    vec3 color;\n"                   \
+    "    flat uvec2 texture_page;\n"      \
+    "    flat uvec2 clut;\n"              \
+    "    flat uvec4 texture_window;\n"    \
+    "    flat uint texture_depth;\n"      \
+    "    flat uint flags;\n"              \
+    "    flat uint blend;\n"              \
+    "    flat uvec4 texel_range;\n"
+
+/*
+ * Each corner goes on to the geometry shader as it is given, but a kept
+ * triangle's, which is first moved to where it is at the moment: by how
+ * far its place at the moment, part of the way from where it was in the
+ * frame before, is projected from where the frame drew it, as
+ * Interpolation_MoveTriangle moves a corner in the world; or, one that
+ * moves on the screen, by what is left of its way from where the frame
+ * before drew it. Its places are
+ * measured from the frame's camera, so `camera_step` is where the camera
+ * of the moment is. The depth is kept off the camera's plane, as the GTE's
+ * is beyond its limits (Gte_DepthBeyond). A triangle is drawn `farther`
+ * from the camera, as a part of its distance, where it is on the screen:
+ * w times as much at each corner changes its depth alone.
+ */
 static const char gVertexShader[] =
     "#version 330 core\n"
-    GLSL_DEFINE(VRAM_WIDTH)
-    GLSL_DEFINE(VRAM_HEIGHT)
-    GLSL_DEFINE(PIXEL_CENTER)
-    GLSL_DEFINE(EDGE_NUDGE)
-    GLSL_DEFINE(NEAREST_DRAWN)
-    GLSL_DEFINE(VERTEX_IN_PERSPECTIVE)
-    "uniform int vram_scale;\n"
-    "uniform bool multisampled;\n"
-    /* The rectangle of video memory drawn into, at the PS1's resolution: all of it, or a picture's. */
-    "uniform ivec2 target_origin;\n"
-    "uniform ivec2 target_size;\n"
+    GLSL_DEFINE(MOTION_NONE)
+    GLSL_DEFINE(MOTION_IN_WORLD)
+    GLSL_DEFINE(MOTION_ON_SCREEN)
+    GLSL_DEFINE(GTE_LEAST_DEPTH)
+    "uniform float fraction;\n"
+    "uniform mat3 camera_now;\n"
+    "uniform mat3 camera_then;\n"
+    "uniform vec3 camera_step;\n"
+    "uniform float farther;\n"
+    "in vec3 place_now;\n"
+    "in vec3 place_before;\n"
+    "in vec2 screen_scale;\n"
+    "in uint motion;\n"
     "in vec2 position;\n"
     "in float w;\n"
     "in vec2 texel;\n"
@@ -286,21 +373,184 @@ static const char gVertexShader[] =
     "in vec3 color;\n"
     "in uint texture_depth;\n"
     "in uint flags;\n"
+    "in uint blend;\n"
     "in uvec4 texel_range;\n"
+    "out Corner {\n"
+    /* In video memory, at the PS1's resolution, and how far from the camera (see OpenGlVertex). */
+    "    vec2 position;\n"
+    "    float w;\n"
+    GLSL_CORNER_FIELDS
+    "} corner;\n"
+    "float DepthBeyond(float depth) {\n"
+    "    return abs(depth) < GTE_LEAST_DEPTH ? (depth < 0.0 ? -GTE_LEAST_DEPTH : GTE_LEAST_DEPTH) : depth;\n"
+    "}\n"
+    "void main() {\n"
+    "    corner.position = position;\n"
+    "    corner.w = w;\n"
+    "    if (motion == uint(MOTION_ON_SCREEN)) {\n"
+    "        corner.position += place_before.xy * (1.0 - fraction);\n"
+    "    } else if (motion != uint(MOTION_NONE)) {\n"
+    /* Not mix(): a corner that stands still has the same place at every moment, to the last bit. */
+    "        vec3 view_now = place_now;\n"
+    "        vec3 view_then = place_before + (place_now - place_before) * fraction;\n"
+    "        if (motion == uint(MOTION_IN_WORLD)) {\n"
+    "            view_now = camera_now * place_now;\n"
+    "            view_then = camera_then * (view_then - camera_step);\n"
+    "        }\n"
+    "        float depth_now = DepthBeyond(view_now.z);\n"
+    "        float depth_then = DepthBeyond(view_then.z);\n"
+    "        corner.position += screen_scale * (view_then.xy / depth_then - view_now.xy / depth_now);\n"
+    "        corner.w = (corner.w + depth_then - depth_now) * (1.0 + farther);\n"
+    "    }\n"
+    "    corner.texel = texel;\n"
+    "    corner.color = color;\n"
+    "    corner.texture_page = texture_page;\n"
+    "    corner.clut = clut;\n"
+    "    corner.texture_window = texture_window;\n"
+    "    corner.texture_depth = texture_depth;\n"
+    "    corner.flags = flags;\n"
+    "    corner.blend = blend;\n"
+    "    corner.texel_range = texel_range;\n"
+    "}\n";
+
+/*
+ * Takes a triangle's three corners together: moves its edges out if it is
+ * to be drawn bigger than it is (see EXPANSION), and puts each corner where
+ * OpenGL draws it.
+ */
+static const char gGeometryShader[] =
+    "#version 330 core\n"
+    GLSL_DEFINE(PIXEL_CENTER)
+    GLSL_DEFINE(EDGE_NUDGE)
+    GLSL_DEFINE(NEAREST_DRAWN)
+    GLSL_DEFINE(VERTEX_IN_PERSPECTIVE)
+    GLSL_DEFINE(VERTEX_EXPANDED)
+    GLSL_DEFINE(EXPANSION)
+    GLSL_DEFINE(MITER_LIMIT)
+    GLSL_DEFINE(LEAST_EXPANDED_THICKNESS)
+    "layout(triangles) in;\n"
+    "layout(triangle_strip, max_vertices = 3) out;\n"
+    "uniform int vram_scale;\n"
+    "uniform bool multisampled;\n"
+    /* The rectangle of video memory drawn into, at the PS1's resolution: all of it, or a picture's. */
+    "uniform ivec2 target_origin;\n"
+    "uniform ivec2 target_size;\n"
+    "in Corner {\n"
+    "    vec2 position;\n"
+    "    float w;\n"
+    GLSL_CORNER_FIELDS
+    "} corners[];\n"
     "out Primitive {\n"
+    GLSL_CORNER_FIELDS
+    "} primitive;\n"
+    /* A triangle's corners as they are drawn: where, how far from the camera, and the texel and colour there. */
+    "struct Drawn {\n"
+    "    vec2 position;\n"
+    "    float w;\n"
     "    vec2 texel;\n"
     "    vec3 color;\n"
-    "    flat uvec2 texture_page;\n"
-    "    flat uvec2 clut;\n"
-    "    flat uvec4 texture_window;\n"
-    "    flat uint texture_depth;\n"
-    "    flat uint flags;\n"
-    "    flat uvec4 texel_range;\n"
-    "} primitive;\n"
+    "};\n"
+    /* Twice the area of the triangle from a to b to a point: positive if it turns one way, negative the other. */
+    "float TwiceArea(vec2 a, vec2 b, vec2 point) {\n"
+    "    return (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x);\n"
+    "}\n"
+    /* The unit vector at right angles to a triangle's edge from a to b, away from the triangle. */
+    "vec2 OutwardNormal(vec2 a, vec2 b, float twice_area) {\n"
+    "    vec2 along = b - a;\n"
+    /* (along.y, -along.x) is on the side of the edge where TwiceArea is negative. */
+    "    float outward = twice_area > 0.0 ? 1.0 : -1.0;\n"
+    "    return outward * vec2(along.y, -along.x) / length(along);\n"
+    "}\n"
+    /*
+     * How far a corner moves to put the edges either side of it `expansion`
+     * further out: along the sum of their outward normals, to where the
+     * moved edges meet, or MITER_LIMIT times `expansion` at most. The sum is
+     * twice the cosine of half the angle between the normals long, and the
+     * moved edges meet `expansion` over that cosine out.
+     */
+    "vec2 CornerOffset(vec2 normal_before, vec2 normal_after, float expansion) {\n"
+    "    vec2 sum = normal_before + normal_after;\n"
+    "    float sum_length = length(sum);\n"
+    "    return sum / sum_length * min(2.0 / sum_length, MITER_LIMIT) * expansion;\n"
+    "}\n"
+    /* How thick a triangle is, from its longest edge to the corner across: twice its area over that edge's length. */
+    "float Thickness(Drawn triangle[3], float twice_area) {\n"
+    "    float longest = max(distance(triangle[0].position, triangle[1].position),\n"
+    "                        max(distance(triangle[1].position, triangle[2].position),\n"
+    "                            distance(triangle[2].position, triangle[0].position)));\n"
+    "    return longest > 0.0 ? abs(twice_area) / longest : 0.0;\n"
+    "}\n"
+    /*
+     * The corner a triangle would have at a point of its plane, outside it
+     * or in it: the texel and colour OpenGL would put there, across the
+     * triangle in perspective, where a value over w and 1 over w go
+     * straight across the screen, not the value. FALSE for a point on or
+     * beyond the plane's horizon, which has none. A colour carried out past
+     * the corners is kept to what a channel holds.
+     */
+    "bool Extrapolate(Drawn triangle[3], float twice_area, vec2 point, out Drawn corner) {\n"
+    "    float inverse_w = 0.0;\n"
+    "    vec2 texel = vec2(0.0);\n"
+    "    vec3 color = vec3(0.0);\n"
+    "    for (int i = 0; i < 3; i++) {\n"
+    /* The point's barycentric coordinates: how much of each corner it is made of, negative for one it is beyond. */
+    "        float weight = TwiceArea(triangle[(i + 1) % 3].position, triangle[(i + 2) % 3].position, point)\n"
+    "                     / twice_area;\n"
+    "        inverse_w += weight / triangle[i].w;\n"
+    "        texel += weight * triangle[i].texel / triangle[i].w;\n"
+    "        color += weight * triangle[i].color / triangle[i].w;\n"
+    "    }\n"
+    /* Not `inverse_w <= 0.0`: a sum that isn't a number has no corner either. */
+    "    if (!(inverse_w > 0.0)) {\n"
+    "        return false;\n"
+    "    }\n"
+    "    corner = Drawn(point, 1.0 / inverse_w, texel / inverse_w, clamp(color / inverse_w, 0.0, 255.0));\n"
+    "    return true;\n"
+    "}\n"
+    /*
+     * A triangle moved out at each edge by EXPANSION, or by its thickness
+     * if it is thinner, its texels and colours carried out with them. FALSE,
+     * leaving it as it is, if it is cut off near the camera, where its
+     * edges lead off anywhere, is thinner than LEAST_EXPANDED_THICKNESS, or
+     * a corner would move past the horizon.
+     */
+    "bool Expand(inout Drawn triangle[3]) {\n"
+    "    if (min(triangle[0].w, min(triangle[1].w, triangle[2].w)) < NEAREST_DRAWN) {\n"
+    "        return false;\n"
+    "    }\n"
+    "    float twice_area = TwiceArea(triangle[0].position, triangle[1].position, triangle[2].position);\n"
+    "    float thickness = Thickness(triangle, twice_area);\n"
+    "    if (thickness < LEAST_EXPANDED_THICKNESS) {\n"
+    "        return false;\n"
+    "    }\n"
+    /* Edge i runs from corner i to the next, so corner i is between edges i - 1 and i. */
+    "    vec2 normals[3];\n"
+    "    for (int i = 0; i < 3; i++) {\n"
+    "        normals[i] = OutwardNormal(triangle[i].position, triangle[(i + 1) % 3].position, twice_area);\n"
+    "    }\n"
+    "    Drawn expanded[3];\n"
+    "    for (int i = 0; i < 3; i++) {\n"
+    "        vec2 offset = CornerOffset(normals[(i + 2) % 3], normals[i], min(EXPANSION, thickness));\n"
+    "        if (!Extrapolate(triangle, twice_area, triangle[i].position + offset, expanded[i])) {\n"
+    "            return false;\n"
+    "        }\n"
+    "    }\n"
+    "    triangle = expanded;\n"
+    "    return true;\n"
+    "}\n"
     "void main() {\n"
     "    vec2 framebuffer_size = vec2(target_size) * float(vram_scale);\n"
     "    float nudge = multisampled ? 0.0 : PIXEL_CENTER - EDGE_NUDGE;\n"
-    "    vec2 in_framebuffer = (position - vec2(target_origin)) * float(vram_scale) + nudge;\n"
+    "    uint flags = corners[0].flags;\n"
+    "    Drawn triangle[3];\n"
+    "    for (int i = 0; i < 3; i++) {\n"
+    "        triangle[i] = Drawn(corners[i].position, corners[i].w, corners[i].texel, corners[i].color);\n"
+    "    }\n"
+    "    if ((flags & uint(VERTEX_EXPANDED)) != 0u && !Expand(triangle)) {\n"
+    "        flags &= ~uint(VERTEX_EXPANDED);\n"
+    "    }\n"
+    "    for (int i = 0; i < 3; i++) {\n"
+    "        vec2 in_framebuffer = (triangle[i].position - vec2(target_origin)) * float(vram_scale) + nudge;\n"
     /*
      * To OpenGL's -1 to 1 across the framebuffer, whose first row is the
      * target's, times w, which OpenGL undoes. OpenGL draws only where z is
@@ -308,16 +558,21 @@ static const char gVertexShader[] =
      * NEAREST_DRAWN from the camera, and a corner behind it, at a negative w,
      * is where the triangle's edges lead.
      */
-    "    float nearest = (int(flags) & VERTEX_IN_PERSPECTIVE) != 0 ? NEAREST_DRAWN : 0.0;\n"
-    "    gl_Position = vec4((in_framebuffer / framebuffer_size * 2.0 - 1.0) * w, -nearest, w);\n"
-    "    primitive.texel = texel;\n"
-    "    primitive.color = color;\n"
-    "    primitive.texture_page = texture_page;\n"
-    "    primitive.clut = clut;\n"
-    "    primitive.texture_window = texture_window;\n"
-    "    primitive.texture_depth = texture_depth;\n"
-    "    primitive.flags = flags;\n"
-    "    primitive.texel_range = texel_range;\n"
+    "        float nearest = (flags & uint(VERTEX_IN_PERSPECTIVE)) != 0u ? NEAREST_DRAWN : 0.0;\n"
+    "        gl_Position = vec4((in_framebuffer / framebuffer_size * 2.0 - 1.0) * triangle[i].w, -nearest,\n"
+    "                           triangle[i].w);\n"
+    "        primitive.texel = triangle[i].texel;\n"
+    "        primitive.color = triangle[i].color;\n"
+    "        primitive.texture_page = corners[i].texture_page;\n"
+    "        primitive.clut = corners[i].clut;\n"
+    "        primitive.texture_window = corners[i].texture_window;\n"
+    "        primitive.texture_depth = corners[i].texture_depth;\n"
+    "        primitive.flags = flags;\n"
+    "        primitive.blend = corners[i].blend;\n"
+    "        primitive.texel_range = corners[i].texel_range;\n"
+    "        EmitVertex();\n"
+    "    }\n"
+    "    EndPrimitive();\n"
     "}\n";
 
 static const char gFragmentShader[] =
@@ -334,6 +589,8 @@ static const char gFragmentShader[] =
     GLSL_DEFINE(VERTEX_RECTANGLE)
     GLSL_DEFINE(TEXELS_OPAQUE)
     GLSL_DEFINE(TEXELS_SEMI_TRANSPARENT)
+    GLSL_DEFINE(BLEND_NONE)
+    GLSL_DEFINE(BLEND_FIRST_MODE)
     GLSL_DEFINE(DEPTH_BITS)
     /* How far OpenGL's interpolation can be from exact: added before rounding down, so whole numbers stay whole. */
     "#define INTERPOLATION_ERROR (1.0 / 1024.0)\n"
@@ -352,16 +609,14 @@ static const char gFragmentShader[] =
      */
     "uniform float pull;\n"
     "in Primitive {\n"
-    "    vec2 texel;\n"
-    "    vec3 color;\n"
-    "    flat uvec2 texture_page;\n"
-    "    flat uvec2 clut;\n"
-    "    flat uvec4 texture_window;\n"
-    "    flat uint texture_depth;\n"
-    "    flat uint flags;\n"
-    "    flat uvec4 texel_range;\n"
+    GLSL_CORNER_FIELDS
     "} primitive;\n"
-    "out vec4 pixel;\n"
+    "layout(location = 0, index = 0) out vec4 pixel;\n"
+    /* How much of the pixel behind stays, where the batch is blended by vertex (see BLENDED_BY_VERTEX). */
+    "layout(location = 0, index = 1) out vec4 behind_kept;\n"
+    /* Each semi-transparency mode's share of the front pixel and of the one behind; the subtracting mode's aren't used. */
+    "const float FRONT_SHARES[4] = float[4](0.5, 1.0, 1.0, 0.25);\n"
+    "const float BEHIND_SHARES[4] = float[4](0.5, 1.0, 1.0, 1.0);\n"
     /* An attribute's value at the PS1's sample point: unless multisampled, EDGE_NUDGE up and left of OpenGL's. */
     "vec2 AtSamplePoint(vec2 value) {\n"
     "    return multisampled ? value : value - EDGE_NUDGE * (dFdx(value) + dFdy(value));\n"
@@ -482,6 +737,8 @@ static const char gFragmentShader[] =
     "    }\n"
     "    int dither_offset = (flags & VERTEX_DITHERED) != 0 ? dither[position.y % 4 * 4 + position.x % 4] : 0;\n"
     "    uint mask_bit = (flags & VERTEX_SET_MASK) != 0 ? 1u : 0u;\n"
+    /* A semi-transparent primitive is so all over, or, textured, where its texels have the mask bit. */
+    "    bool semi_transparent = true;\n"
     "    vec3 drawn;\n"
     "    if ((flags & VERTEX_TEXTURED) != 0) {\n"
     "        Sample texel = (flags & VERTEX_FILTERED) != 0 ? Bilinear(texel_position) : Nearest(texel_position);\n"
@@ -490,6 +747,7 @@ static const char gFragmentShader[] =
     "            discard;\n"
     "        }\n"
     "        mask_bit |= texel.mask_bit;\n"
+    "        semi_transparent = texel.mask_bit == 1u;\n"
     /*
      * Modulated, the texel is times the colour over 128: in the GPU's way,
      * its 5 bits times the colour's 8, over 16, as an 8-bit value.
@@ -506,8 +764,19 @@ static const char gFragmentShader[] =
     "    } else {\n"
     "        drawn = vec3(To5Bits(color, dither_offset)) / 31.0;\n"
     "    }\n"
-    /* The framebuffer keeps each channel to 0 to 1. */
-    "    pixel = vec4(drawn, float(mask_bit));\n"
+    "    float front_share = 1.0;\n"
+    "    float behind_share = 0.0;\n"
+    "    if (primitive.blend != uint(BLEND_NONE) && semi_transparent) {\n"
+    "        front_share = FRONT_SHARES[primitive.blend - uint(BLEND_FIRST_MODE)];\n"
+    "        behind_share = BEHIND_SHARES[primitive.blend - uint(BLEND_FIRST_MODE)];\n"
+    "    }\n"
+    /*
+     * A channel is kept to 0 to 1, as the framebuffer keeps it, before its
+     * share is taken: a texel times a bright colour can be more than 1.
+     * Alpha, the mask bit, is never blended.
+     */
+    "    pixel = vec4(clamp(drawn, 0.0, 1.0) * front_share, float(mask_bit));\n"
+    "    behind_kept = vec4(behind_share);\n"
     /* In perspective, gl_FragCoord.w is 1 over the distance from the camera. */
     "    float from_camera = (1.0 - pull) / gl_FragCoord.w;\n"
     "    gl_FragDepth = clamp(log2(from_camera) / float(DEPTH_BITS), 0.0, 1.0);\n"
@@ -565,6 +834,11 @@ static GLint gTargetOriginLocation;
 static GLint gTargetSizeLocation;
 static GLint gTakingPixelsLocation;
 static GLint gPullLocation;
+static GLint gFractionLocation;
+static GLint gCameraNowLocation;
+static GLint gCameraThenLocation;
+static GLint gCameraStepLocation;
+static GLint gFartherLocation;
 static GLuint gImageProgram;
 static GLint gImageScaleLocation;
 static GLint gImageVramScaleLocation;
@@ -576,6 +850,28 @@ static GLuint gVertexBuffer;
 static OpenGlVertex gBatch[BATCH_CAPACITY];
 static u32 gBatchLength;
 static BatchState gBatchState;
+
+/* A kept triangle's batches: one, or for a semi-transparent textured one of the world, two (see TEXELS_OPAQUE). */
+#define KEPT_STATES_MOST 2
+
+typedef struct KeptTriangle {
+    BatchState states[KEPT_STATES_MOST];
+    u32 state_count;
+} KeptTriangle;
+
+/* A set of kept triangles: their vertices in a buffer of its own, and how each is drawn. */
+typedef struct KeptSet {
+    GLuint vertex_array;
+    GLuint vertex_buffer;
+    u32 scale; /* the resolution scale its batches' drawing areas are at */
+    u32 count;
+    KeptTriangle triangles[RENDERER_KEPT_TRIANGLES];
+} KeptSet;
+
+static KeptSet gKeptSets[RENDERER_KEPT_SETS];
+/* The set being filled, between start_keeping and finish_keeping, and its vertices until they are sent to it. */
+static KeptSet *gKeeping;
+static KeptVertex gKeptVertices[RENDERER_KEPT_TRIANGLES * 3];
 
 /* What has been drawn into since the copy was last brought up to date. */
 static VramRect gStale;
@@ -701,8 +997,8 @@ static void OpenGl_SetBlending(const BatchState *state) {
  * batch's stencil test compares with, or, for a semi-transparent batch, what
  * it was, as what is behind it shows through.
  */
-static GLenum OpenGl_DrawnStencil(void) {
-    return gBatchState.blended ? GL_KEEP : GL_REPLACE;
+static GLenum OpenGl_DrawnStencil(const BatchState *state) {
+    return state->blended ? GL_KEEP : GL_REPLACE;
 }
 
 /* After drawing the world, everything is drawn flat again, without a depth test, until the next of the world. */
@@ -721,7 +1017,7 @@ static void OpenGl_EndWorldBatch(void) {
  * would have. Flat is how the PS1 draws everything, in the game's order, so
  * the world is drawn over it whatever depth was left there.
  */
-static void OpenGl_TakeFlatPixels(void) {
+static void OpenGl_TakeFlatPixels(GLint first, GLsizei count) {
     gGl.Enable(GL_DEPTH_TEST);
     gGl.DepthFunc(GL_ALWAYS);
     gGl.ColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
@@ -729,7 +1025,7 @@ static void OpenGl_TakeFlatPixels(void) {
     /* A thing's stencil value is greater than a flat pixel's alone. */
     gGl.StencilFunc(GL_GREATER, STENCIL_THING, STENCIL_MASK);
     gGl.StencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-    gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
+    gGl.DrawArrays(GL_TRIANGLES, first, count);
     gGl.Uniform1i(gTakingPixelsLocation, FALSE);
     gGl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     gGl.DepthFunc(GL_LEQUAL);
@@ -750,13 +1046,13 @@ static void OpenGl_TakeFlatPixels(void) {
  * before. A semi-transparent one leaves the depth as it was, as what is
  * behind it shows through.
  */
-static void OpenGl_DrawThingBatch(void) {
-    OpenGl_TakeFlatPixels();
-    gGl.DepthMask(gBatchState.blended ? GL_FALSE : GL_TRUE);
+static void OpenGl_DrawThingBatch(const BatchState *state, GLint first, GLsizei count) {
+    OpenGl_TakeFlatPixels(first, count);
+    gGl.DepthMask(state->blended ? GL_FALSE : GL_TRUE);
     /* Where a thing or the ground drew last. */
     gGl.StencilFunc(GL_LEQUAL, STENCIL_THING, STENCIL_MASK);
-    gGl.StencilOp(GL_KEEP, GL_KEEP, OpenGl_DrawnStencil());
-    gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
+    gGl.StencilOp(GL_KEEP, GL_KEEP, OpenGl_DrawnStencil(state));
+    gGl.DrawArrays(GL_TRIANGLES, first, count);
     OpenGl_EndWorldBatch();
 }
 
@@ -782,20 +1078,20 @@ static void OpenGl_DrawThingBatch(void) {
  * on top; the depth stays the nearest. A semi-transparent batch leaves the
  * depth as it was, as what is behind it shows through.
  */
-static void OpenGl_DrawGroundBatch(void) {
-    OpenGl_TakeFlatPixels();
-    if (gBatchState.blended) {
+static void OpenGl_DrawGroundBatch(const BatchState *state, GLint first, GLsizei count) {
+    OpenGl_TakeFlatPixels(first, count);
+    if (state->blended) {
         /* Over a thing, where nearer than it. */
         gGl.DepthMask(GL_FALSE);
         gGl.StencilFunc(GL_EQUAL, STENCIL_THING, STENCIL_MASK);
         gGl.StencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-        gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
+        gGl.DrawArrays(GL_TRIANGLES, first, count);
     } else {
         /* Depth alone: the nearest, marked as the ground's where the batch is it. */
         gGl.ColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
         gGl.StencilFunc(GL_ALWAYS, STENCIL_GROUND, STENCIL_MASK);
         gGl.StencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-        gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
+        gGl.DrawArrays(GL_TRIANGLES, first, count);
         gGl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         gGl.DepthMask(GL_FALSE);
     }
@@ -803,7 +1099,7 @@ static void OpenGl_DrawGroundBatch(void) {
     gGl.Uniform1f(gPullLocation, GROUND_TIE);
     gGl.StencilFunc(GL_EQUAL, STENCIL_GROUND, STENCIL_MASK);
     gGl.StencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-    gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
+    gGl.DrawArrays(GL_TRIANGLES, first, count);
     gGl.Uniform1f(gPullLocation, 0.0f);
     OpenGl_EndWorldBatch();
 }
@@ -817,14 +1113,39 @@ static void OpenGl_DrawGroundBatch(void) {
  * the ground isn't, and so would the surface drawn again after them at the
  * same place, as the floor's slabs are at their seams.
  */
-static void OpenGl_DrawOnSurfaceBatch(void) {
+static void OpenGl_DrawOnSurfaceBatch(GLint first, GLsizei count) {
     gGl.Enable(GL_DEPTH_TEST);
     gGl.DepthFunc(GL_ALWAYS);
     gGl.Uniform1f(gPullLocation, ON_SURFACE_PULL);
     gGl.StencilFunc(GL_ALWAYS, STENCIL_THING, STENCIL_MASK);
-    gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
+    gGl.DrawArrays(GL_TRIANGLES, first, count);
     gGl.Uniform1f(gPullLocation, 0.0f);
     OpenGl_EndWorldBatch();
+}
+
+/* Draws `count` vertices from `first` of the vertex array bound, as a batch in `state`, into the target. */
+static void OpenGl_DrawBatch(const BatchState *state, GLint first, GLsizei count) {
+    gGl.BindFramebuffer(GL_FRAMEBUFFER, gTarget.framebuffer->framebuffer);
+    gGl.Viewport(0, 0, gTarget.width * gScale, gTarget.height * gScale);
+    gGl.UseProgram(gProgram);
+    gGl.BindTexture(GL_TEXTURE_2D, gCopy.texture);
+    gGl.Uniform1i(gTexelsDrawnLocation, state->texels_drawn);
+    OpenGl_Scissor(state->area);
+    OpenGl_SetBlending(state);
+    switch (state->placement) {
+    case PLACED_FLAT:
+        gGl.DrawArrays(GL_TRIANGLES, first, count);
+        break;
+    case PLACED_GROUND:
+        OpenGl_DrawGroundBatch(state, first, count);
+        break;
+    case PLACED_THING:
+        OpenGl_DrawThingBatch(state, first, count);
+        break;
+    case PLACED_ON_SURFACE:
+        OpenGl_DrawOnSurfaceBatch(first, count);
+        break;
+    }
 }
 
 /* Draws the batch, and empties it. */
@@ -832,30 +1153,10 @@ static void OpenGl_Flush(void) {
     if (gBatchLength == 0) {
         return;
     }
-    gGl.BindFramebuffer(GL_FRAMEBUFFER, gTarget.framebuffer->framebuffer);
-    gGl.Viewport(0, 0, gTarget.width * gScale, gTarget.height * gScale);
-    gGl.UseProgram(gProgram);
     gGl.BindVertexArray(gVertexArray);
-    gGl.BindTexture(GL_TEXTURE_2D, gCopy.texture);
-    gGl.Uniform1i(gTexelsDrawnLocation, gBatchState.texels_drawn);
-    OpenGl_Scissor(gBatchState.area);
-    OpenGl_SetBlending(&gBatchState);
     gGl.BindBuffer(GL_ARRAY_BUFFER, gVertexBuffer);
     gGl.BufferData(GL_ARRAY_BUFFER, gBatchLength * sizeof(gBatch[0]), gBatch, GL_STREAM_DRAW);
-    switch (gBatchState.placement) {
-    case PLACED_FLAT:
-        gGl.DrawArrays(GL_TRIANGLES, 0, gBatchLength);
-        break;
-    case PLACED_GROUND:
-        OpenGl_DrawGroundBatch();
-        break;
-    case PLACED_THING:
-        OpenGl_DrawThingBatch();
-        break;
-    case PLACED_ON_SURFACE:
-        OpenGl_DrawOnSurfaceBatch();
-        break;
-    }
+    OpenGl_DrawBatch(&gBatchState, 0, gBatchLength);
     gBatchLength = 0;
 }
 
@@ -926,15 +1227,33 @@ static BatchState OpenGl_BatchState(const GpuStyle *style, s32 blended, s32 texe
     float left;
     float right;
 
-    OpenGl_AreaAcross(style, &left, &right);
     state.blended = blended;
     state.semi_mode = blended ? style->semi_mode : 0;
     state.texels_drawn = texels_drawn;
-    state.area.left = lroundf(left * gScale);
+    state.area.left = style->area_left * gScale;
     state.area.top = style->area_top * gScale;
-    state.area.right = lroundf(right * gScale);
+    state.area.right = (style->area_right + 1) * gScale;
     state.area.bottom = (style->area_bottom + 1) * gScale;
+    /* Only a squeezed area has parts of a pixel to round: this is worked out for every primitive drawn or kept. */
+    if (style->squeeze_area) {
+        OpenGl_AreaAcross(style, &left, &right);
+        state.area.left = lroundf(left * gScale);
+        state.area.right = lroundf(right * gScale);
+    }
     state.placement = placement;
+    return state;
+}
+
+/* Whether a primitive is blended by its vertices: a flat one, unless it subtracts (see BLENDED_BY_VERTEX). */
+static s32 OpenGl_BlendsByVertex(const GpuStyle *style, s32 flat) {
+    return flat && !(style->semi_transparent && style->semi_mode == SEMI_SUBTRACT);
+}
+
+/* The state of the batch that flat primitives blended by their vertices share, whatever their blending. */
+static BatchState OpenGl_FlatBatchState(const GpuStyle *style) {
+    BatchState state = OpenGl_BatchState(style, TRUE, TEXELS_ALL, PLACED_FLAT);
+
+    state.semi_mode = BLENDED_BY_VERTEX;
     return state;
 }
 
@@ -954,30 +1273,90 @@ static void OpenGl_Add(const OpenGlVertex *vertices, u32 count, BatchState state
     gBatchLength += count;
 }
 
-/*
- * Draws a primitive's triangles, which cover `bounds`, placed as asked. A
- * picture's are no part of video memory, which the copy is of.
- */
-static void OpenGl_DrawPrimitive(const OpenGlVertex *vertices, u32 count, GpuBounds bounds, const GpuStyle *style,
-                                 Placement placement) {
-    float area_left;
-    float area_right;
+/* Whether a primitive is cut off near the camera: a vertex in perspective is nearer than NEAREST_DRAWN, or behind. */
+static s32 OpenGl_CutNearCamera(const OpenGlVertex *vertices, u32 count) {
+    u32 i;
 
+    for (i = 0; i < count; i++) {
+        if ((vertices[i].flags & VERTEX_IN_PERSPECTIVE) && vertices[i].w < NEAREST_DRAWN) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/*
+ * The pixels a primitive's triangles may cover, from where their vertices
+ * are drawn, which needn't be whole pixels, and as far past them as a
+ * triangle to be expanded can reach; or, cut off near the camera, where
+ * the triangles' edges may lead off anywhere, all of video memory.
+ */
+static GpuBounds OpenGl_Bounds(const OpenGlVertex *vertices, u32 count) {
+    static const GpuBounds everywhere = {0, 0, VRAM_WIDTH - 1, VRAM_HEIGHT - 1};
+    float reach = (vertices[0].flags & VERTEX_EXPANDED) ? EXPANSION * MITER_LIMIT : 0.0f;
+    GpuBounds bounds;
+    u32 i;
+
+    if (OpenGl_CutNearCamera(vertices, count)) {
+        return everywhere;
+    }
+    bounds.left = floorf(vertices[0].x - reach);
+    bounds.right = ceilf(vertices[0].x + reach);
+    bounds.top = floorf(vertices[0].y - reach);
+    bounds.bottom = ceilf(vertices[0].y + reach);
+    for (i = 1; i < count; i++) {
+        bounds.left = MIN(bounds.left, floorf(vertices[i].x - reach));
+        bounds.right = MAX(bounds.right, ceilf(vertices[i].x + reach));
+        bounds.top = MIN(bounds.top, floorf(vertices[i].y - reach));
+        bounds.bottom = MAX(bounds.bottom, ceilf(vertices[i].y + reach));
+    }
+    return bounds;
+}
+
+/*
+ * The batches a primitive's triangles are drawn in, placed as asked, in
+ * order, into `states`: how many.
+ */
+static u32 OpenGl_PrimitiveStates(const GpuStyle *style, Placement placement, BatchState states[KEPT_STATES_MOST]) {
     if (style->check_mask) {
         Port_Fatal("drawing that tests mask bits isn't in the OpenGL renderer");
     }
+    if (OpenGl_BlendsByVertex(style, placement == PLACED_FLAT)) {
+        states[0] = OpenGl_FlatBatchState(style);
+        return 1;
+    }
+    if (style->textured && style->semi_transparent) {
+        states[0] = OpenGl_BatchState(style, FALSE, TEXELS_OPAQUE, placement);
+        states[1] = OpenGl_BatchState(style, TRUE, TEXELS_SEMI_TRANSPARENT, placement);
+        return 2;
+    }
+    states[0] = OpenGl_BatchState(style, style->semi_transparent, TEXELS_ALL, placement);
+    return 1;
+}
+
+/*
+ * Draws a primitive's triangles, placed as asked. A picture's are no part
+ * of video memory, which the copy is of.
+ */
+static void OpenGl_DrawPrimitive(const OpenGlVertex *vertices, u32 count, const GpuStyle *style, Placement placement) {
+    GpuBounds bounds;
+    float area_left;
+    float area_right;
+
+    BatchState states[KEPT_STATES_MOST];
+    u32 state_count = OpenGl_PrimitiveStates(style, placement, states);
+    u32 i;
+
     if (style->textured) {
         OpenGl_FreshenTexture(style);
     }
-    if (style->textured && style->semi_transparent) {
-        OpenGl_Add(vertices, count, OpenGl_BatchState(style, FALSE, TEXELS_OPAQUE, placement));
-        OpenGl_Add(vertices, count, OpenGl_BatchState(style, TRUE, TEXELS_SEMI_TRANSPARENT, placement));
-    } else {
-        OpenGl_Add(vertices, count, OpenGl_BatchState(style, style->semi_transparent, TEXELS_ALL, placement));
+    for (i = 0; i < state_count; i++) {
+        OpenGl_Add(vertices, count, states[i]);
     }
     if (!OpenGl_DrawingVram()) {
         return;
     }
+    bounds = OpenGl_Bounds(vertices, count);
     OpenGl_AreaAcross(style, &area_left, &area_right);
     OpenGl_MarkStale(MAX(bounds.left, (s32)floorf(area_left)), MAX(bounds.top, style->area_top),
                      MIN(bounds.right + 1, (s32)ceilf(area_right)), MIN(bounds.bottom, style->area_bottom) + 1);
@@ -1015,139 +1394,11 @@ static OpenGlVertex OpenGl_Vertex(const GpuVertex *vertex, const GpuStyle *style
     result.flags = (style->textured ? VERTEX_TEXTURED : 0) | (style->raw_texture ? VERTEX_RAW_TEXTURE : 0)
                  | (style->dithered ? VERTEX_DITHERED : 0) | (style->set_mask ? VERTEX_SET_MASK : 0)
                  | (in_perspective ? VERTEX_IN_PERSPECTIVE : 0);
+    /* A primitive not in perspective is placed flat (see OpenGl_TrianglePlacement). */
+    if (OpenGl_BlendsByVertex(style, !in_perspective) && style->semi_transparent) {
+        result.blend = BLEND_FIRST_MODE + style->semi_mode;
+    }
     return result;
-}
-
-/* Whether a primitive is cut off near the camera: a vertex in perspective is nearer than NEAREST_DRAWN, or behind. */
-static s32 OpenGl_CutNearCamera(const OpenGlVertex *vertices, u32 count) {
-    u32 i;
-
-    for (i = 0; i < count; i++) {
-        if ((vertices[i].flags & VERTEX_IN_PERSPECTIVE) && vertices[i].w < NEAREST_DRAWN) {
-            return TRUE;
-        }
-    }
-    return FALSE;
-}
-
-/*
- * The pixels a primitive's triangles may cover, from where their vertices
- * are drawn, which needn't be whole pixels; or, cut off near the camera,
- * where the triangles' edges may lead off anywhere, all of video memory.
- */
-static GpuBounds OpenGl_Bounds(const OpenGlVertex *vertices, u32 count) {
-    static const GpuBounds everywhere = {0, 0, VRAM_WIDTH - 1, VRAM_HEIGHT - 1};
-    GpuBounds bounds;
-    u32 i;
-
-    if (OpenGl_CutNearCamera(vertices, count)) {
-        return everywhere;
-    }
-    bounds.left = floorf(vertices[0].x);
-    bounds.right = ceilf(vertices[0].x);
-    bounds.top = floorf(vertices[0].y);
-    bounds.bottom = ceilf(vertices[0].y);
-    for (i = 1; i < count; i++) {
-        bounds.left = MIN(bounds.left, floorf(vertices[i].x));
-        bounds.right = MAX(bounds.right, ceilf(vertices[i].x));
-        bounds.top = MIN(bounds.top, floorf(vertices[i].y));
-        bounds.bottom = MAX(bounds.bottom, ceilf(vertices[i].y));
-    }
-    return bounds;
-}
-
-/* Twice the area of the triangle from a to b to the point (x, y): positive if it turns one way, negative the other. */
-static float OpenGl_TwiceArea(const OpenGlVertex *a, const OpenGlVertex *b, float x, float y) {
-    return (b->x - a->x) * (y - a->y) - (b->y - a->y) * (x - a->x);
-}
-
-/* The unit vector at right angles to a triangle's edge from a to b, away from the triangle. */
-static ScreenVector OpenGl_OutwardNormal(const OpenGlVertex *a, const OpenGlVertex *b, float twice_area) {
-    float across = b->x - a->x;
-    float down = b->y - a->y;
-    float length = sqrtf(across * across + down * down);
-    /* (down, -across) is on the side of the edge where OpenGl_TwiceArea is negative. */
-    float outward = twice_area > 0 ? 1.0f : -1.0f;
-    ScreenVector normal = {outward * down / length, -outward * across / length};
-
-    return normal;
-}
-
-/*
- * How far a triangle's corner moves to put the edges either side of it
- * `expansion` further out: along the sum of their outward normals, to where
- * the moved edges meet, or MITER_LIMIT times `expansion` at most.
- */
-static ScreenVector OpenGl_CornerOffset(ScreenVector normal_before, ScreenVector normal_after, float expansion) {
-    ScreenVector sum = {normal_before.x + normal_after.x, normal_before.y + normal_after.y};
-    float length = sqrtf(sum.x * sum.x + sum.y * sum.y);
-    /*
-     * The sum is twice the cosine of half the angle between the normals
-     * long, and the moved edges meet `expansion` over that cosine out.
-     */
-    float distance = MIN(2.0f / length, MITER_LIMIT) * expansion;
-    ScreenVector offset = {sum.x / length * distance, sum.y / length * distance};
-
-    return offset;
-}
-
-static float OpenGl_EdgeLength(const OpenGlVertex *a, const OpenGlVertex *b) {
-    return sqrtf((b->x - a->x) * (b->x - a->x) + (b->y - a->y) * (b->y - a->y));
-}
-
-/* How thick a triangle is, from its longest edge to the corner across: twice its area over that edge's length. */
-static float OpenGl_Thickness(const OpenGlVertex vertices[3], float twice_area) {
-    float longest = MAX(OpenGl_EdgeLength(&vertices[0], &vertices[1]),
-                        MAX(OpenGl_EdgeLength(&vertices[1], &vertices[2]),
-                            OpenGl_EdgeLength(&vertices[2], &vertices[0])));
-
-    return longest > 0 ? fabsf(twice_area) / longest : 0.0f;
-}
-
-/* A colour channel carried out past a triangle's corners, which can go past what a channel holds. */
-static u8 OpenGl_ColorChannel(float channel) {
-    return (u8)MIN(MAX(roundf(channel), 0.0f), (float)UINT8_MAX);
-}
-
-/*
- * The vertex a triangle would have at a point of its plane, outside it or
- * in it: the texel and colour OpenGL would put there, across the triangle
- * in perspective. FALSE for a point on or beyond the plane's horizon, which
- * has none.
- */
-static s32 OpenGl_Extrapolate(const OpenGlVertex triangle[3], float twice_area, float x, float y,
-                              OpenGlVertex *vertex) {
-    /* The point's barycentric coordinates: how much of each corner it is made of, negative for one it is beyond. */
-    float weights[3];
-    float inverse_w = 0.0f;
-    float u = 0.0f;
-    float v = 0.0f;
-    float color[3] = {0.0f, 0.0f, 0.0f};
-    u32 i;
-    u32 channel;
-
-    for (i = 0; i < 3; i++) {
-        weights[i] = OpenGl_TwiceArea(&triangle[(i + 1) % 3], &triangle[(i + 2) % 3], x, y) / twice_area;
-        /* In perspective, a value over w and 1 over w go straight across the screen, not the value. */
-        inverse_w += weights[i] / triangle[i].w;
-        u += weights[i] * triangle[i].u / triangle[i].w;
-        v += weights[i] * triangle[i].v / triangle[i].w;
-        for (channel = 0; channel < 3; channel++) {
-            color[channel] += weights[i] * triangle[i].color[channel] / triangle[i].w;
-        }
-    }
-    if (inverse_w <= 0) {
-        return FALSE;
-    }
-    vertex->x = x;
-    vertex->y = y;
-    vertex->w = 1.0f / inverse_w;
-    vertex->u = u / inverse_w;
-    vertex->v = v / inverse_w;
-    for (channel = 0; channel < 3; channel++) {
-        vertex->color[channel] = OpenGl_ColorChannel(color[channel] / inverse_w);
-    }
-    return TRUE;
 }
 
 /* The texels a triangle's corners span, for the shader to keep its expanded edges, filtering and rectangles to. */
@@ -1162,40 +1413,6 @@ static void OpenGl_SetTexelRange(OpenGlVertex vertices[3]) {
     for (i = 0; i < 3; i++) {
         memcpy(vertices[i].texel_range, range, sizeof(range));
     }
-}
-
-/*
- * A triangle in perspective moved out at each edge by EXPANSION, or by its
- * thickness if it is thinner, its texels and colours carried out with
- * them; or left as it is if it is thinner than LEAST_EXPANDED_THICKNESS or
- * a corner would move past the horizon.
- */
-static void OpenGl_Expand(OpenGlVertex vertices[3]) {
-    float twice_area = OpenGl_TwiceArea(&vertices[0], &vertices[1], vertices[2].x, vertices[2].y);
-    float thickness = OpenGl_Thickness(vertices, twice_area);
-    float expansion = MIN(EXPANSION, thickness);
-    ScreenVector normals[3];
-    OpenGlVertex expanded[3];
-    u32 i;
-
-    if (thickness < LEAST_EXPANDED_THICKNESS) {
-        return;
-    }
-    /* Edge i runs from corner i to the next, so corner i is between edges i - 1 and i. */
-    for (i = 0; i < 3; i++) {
-        normals[i] = OpenGl_OutwardNormal(&vertices[i], &vertices[(i + 1) % 3], twice_area);
-    }
-    for (i = 0; i < 3; i++) {
-        ScreenVector offset = OpenGl_CornerOffset(normals[(i + 2) % 3], normals[i], expansion);
-
-        expanded[i] = vertices[i];
-        if (!OpenGl_Extrapolate(vertices, twice_area, vertices[i].x + offset.x, vertices[i].y + offset.y,
-                                &expanded[i])) {
-            return;
-        }
-        expanded[i].flags |= VERTEX_EXPANDED;
-    }
-    memcpy(vertices, expanded, sizeof(expanded));
 }
 
 /*
@@ -1217,18 +1434,18 @@ static Placement OpenGl_TrianglePlacement(const GpuVertex *v0, const GpuVertex *
 }
 
 /*
- * A triangle. One whose three corners the GTE projected is part of a 3D
- * model or scene: with bilinear filtering its texels are filtered, and in
+ * A triangle's vertices, into `vertices`, and how it is placed. One whose
+ * three corners the GTE projected is part of a 3D model or scene: with bilinear filtering its texels are filtered, and in
  * precise geometry, if their positions are known, it is drawn in
- * perspective, expanded if solid and not cut off near the camera, as part
- * of the world (see Placement). Others, such as text and menus, are drawn
+ * perspective, to be expanded if solid, as part of the world (see
+ * Placement). Others, such as text and menus, are drawn
  * flat, even where smooth motion places their corners at exact positions,
  * and keep their sharp texels.
  */
-static void OpenGl_DrawTriangle(const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2, const GpuStyle *style) {
+static Placement OpenGl_TriangleVertices(const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2,
+                                         const GpuStyle *style, OpenGlVertex vertices[3]) {
     s32 projected = v0->projected && v1->projected && v2->projected;
     s32 in_perspective = projected && gPreciseGeometry && v0->precise && v1->precise && v2->precise;
-    OpenGlVertex vertices[3];
     u32 i;
 
     vertices[0] = OpenGl_Vertex(v0, style, in_perspective);
@@ -1240,11 +1457,19 @@ static void OpenGl_DrawTriangle(const GpuVertex *v0, const GpuVertex *v1, const 
             vertices[i].flags |= VERTEX_FILTERED;
         }
     }
-    if (in_perspective && !style->semi_transparent && !OpenGl_CutNearCamera(vertices, 3)) {
-        OpenGl_Expand(vertices);
+    if (in_perspective && !style->semi_transparent) {
+        for (i = 0; i < 3; i++) {
+            vertices[i].flags |= VERTEX_EXPANDED;
+        }
     }
-    OpenGl_DrawPrimitive(vertices, 3, OpenGl_Bounds(vertices, 3), style,
-                         OpenGl_TrianglePlacement(v0, v1, v2, style, in_perspective));
+    return OpenGl_TrianglePlacement(v0, v1, v2, style, in_perspective);
+}
+
+static void OpenGl_DrawTriangle(const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2, const GpuStyle *style) {
+    OpenGlVertex vertices[3];
+    Placement placement = OpenGl_TriangleVertices(v0, v1, v2, style, vertices);
+
+    OpenGl_DrawPrimitive(vertices, 3, style, placement);
 }
 
 /* A vertex moved across and down, its texel with it. */
@@ -1260,16 +1485,19 @@ static GpuVertex OpenGl_Moved(const GpuVertex *vertex, s32 across, s32 down) {
     return moved;
 }
 
-/* A rectangle, as two triangles, its texels kept to those it spans. */
-static void OpenGl_DrawRectangle(const GpuVertex *corner, s32 width, s32 height, const GpuStyle *style) {
+/* How many vertices a rectangle is drawn with: its triangles'. */
+#define RECTANGLE_VERTICES (RENDERER_RECTANGLE_TRIANGLES * 3)
+
+/* A rectangle's vertices, as two triangles, its texels kept to those it spans: FALSE for one with no pixels. */
+static s32 OpenGl_RectangleVertices(const GpuVertex *corner, s32 width, s32 height, const GpuStyle *style,
+                                    OpenGlVertex vertices[RECTANGLE_VERTICES]) {
     GpuVertex top_right = OpenGl_Moved(corner, width, 0);
     GpuVertex bottom_left = OpenGl_Moved(corner, 0, height);
     GpuVertex bottom_right = OpenGl_Moved(corner, width, height);
-    OpenGlVertex vertices[6];
     u32 i;
 
     if (width <= 0 || height <= 0) {
-        return;
+        return FALSE;
     }
     vertices[0] = OpenGl_Vertex(corner, style, FALSE);
     vertices[1] = OpenGl_Vertex(&top_right, style, FALSE);
@@ -1279,10 +1507,18 @@ static void OpenGl_DrawRectangle(const GpuVertex *corner, s32 width, s32 height,
     vertices[5] = OpenGl_Vertex(&bottom_right, style, FALSE);
     OpenGl_SetTexelRange(&vertices[0]);
     OpenGl_SetTexelRange(&vertices[3]);
-    for (i = 0; i < 6; i++) {
+    for (i = 0; i < RECTANGLE_VERTICES; i++) {
         vertices[i].flags |= VERTEX_RECTANGLE;
     }
-    OpenGl_DrawPrimitive(vertices, 6, OpenGl_Bounds(vertices, 6), style, PLACED_FLAT);
+    return TRUE;
+}
+
+static void OpenGl_DrawRectangle(const GpuVertex *corner, s32 width, s32 height, const GpuStyle *style) {
+    OpenGlVertex vertices[RECTANGLE_VERTICES];
+
+    if (OpenGl_RectangleVertices(corner, width, height, style, vertices)) {
+        OpenGl_DrawPrimitive(vertices, RECTANGLE_VERTICES, style, PLACED_FLAT);
+    }
 }
 
 /* Transfers that wrap around video memory's edges aren't in this renderer yet. */
@@ -1348,7 +1584,7 @@ static void OpenGl_MoveImage(s32 from_x, s32 from_y, s32 width, s32 height, s32 
 }
 
 static void OpenGl_SetUpProgram(void) {
-    gProgram = Gl_CreateProgram(gVertexShader, gFragmentShader);
+    gProgram = Gl_CreateProgram(gVertexShader, gGeometryShader, gFragmentShader);
     gGl.UseProgram(gProgram);
     /* Textures are read from texture unit 0, where the copy is bound. */
     gGl.Uniform1i(Gl_UniformLocation(gProgram, "vram"), 0);
@@ -1362,8 +1598,13 @@ static void OpenGl_SetUpProgram(void) {
     gTargetSizeLocation = Gl_UniformLocation(gProgram, "target_size");
     gTakingPixelsLocation = Gl_UniformLocation(gProgram, "taking_pixels");
     gPullLocation = Gl_UniformLocation(gProgram, "pull");
+    gFractionLocation = Gl_UniformLocation(gProgram, "fraction");
+    gCameraNowLocation = Gl_UniformLocation(gProgram, "camera_now");
+    gCameraThenLocation = Gl_UniformLocation(gProgram, "camera_then");
+    gCameraStepLocation = Gl_UniformLocation(gProgram, "camera_step");
+    gFartherLocation = Gl_UniformLocation(gProgram, "farther");
 
-    gImageProgram = Gl_CreateProgram(gImageVertexShader, gImageFragmentShader);
+    gImageProgram = Gl_CreateProgram(gImageVertexShader, NULL, gImageFragmentShader);
     gGl.UseProgram(gImageProgram);
     gGl.Uniform1i(Gl_UniformLocation(gImageProgram, "image"), 0);
     gImageScaleLocation = Gl_UniformLocation(gImageProgram, "image_scale");
@@ -1372,25 +1613,47 @@ static void OpenGl_SetUpProgram(void) {
     gImageDrawnOriginLocation = Gl_UniformLocation(gImageProgram, "drawn_origin");
 }
 
-static void OpenGl_SetUpVertices(void) {
+/* Has the vertex array bound take `count` inputs from the buffer bound, whose vertices are `stride` bytes apart. */
+static void OpenGl_SetInputs(const VertexInput *inputs, u32 count, size_t stride) {
     u32 i;
 
-    gGl.GenVertexArrays(1, &gVertexArray);
-    gGl.BindVertexArray(gVertexArray);
-    gGl.GenBuffers(1, &gVertexBuffer);
-    gGl.BindBuffer(GL_ARRAY_BUFFER, gVertexBuffer);
-    for (i = 0; i < sizeof(gVertexInputs) / sizeof(gVertexInputs[0]); i++) {
-        const VertexInput *input = &gVertexInputs[i];
+    for (i = 0; i < count; i++) {
+        const VertexInput *input = &inputs[i];
         GLint location = Gl_AttributeLocation(gProgram, input->name);
         const void *offset = (const void *)input->offset;
 
         gGl.EnableVertexAttribArray(location);
         if (input->integer) {
-            gGl.VertexAttribIPointer(location, input->size, input->type, sizeof(OpenGlVertex), offset);
+            gGl.VertexAttribIPointer(location, input->size, input->type, stride, offset);
         } else {
             /* Not normalized: colours reach the shader as 0 to 255, as the PS1 has them. */
-            gGl.VertexAttribPointer(location, input->size, input->type, GL_FALSE, sizeof(OpenGlVertex), offset);
+            gGl.VertexAttribPointer(location, input->size, input->type, GL_FALSE, stride, offset);
         }
+    }
+}
+
+/* Makes a vertex array with a buffer of its own, both left bound. */
+static void OpenGl_MakeVertexArray(GLuint *vertex_array, GLuint *vertex_buffer) {
+    gGl.GenVertexArrays(1, vertex_array);
+    gGl.BindVertexArray(*vertex_array);
+    gGl.GenBuffers(1, vertex_buffer);
+    gGl.BindBuffer(GL_ARRAY_BUFFER, *vertex_buffer);
+}
+
+/*
+ * The batch's vertex array gives the shaders no motion: an input a vertex
+ * array doesn't take from a buffer is 0 for every vertex. A kept set's
+ * vertices start with a vertex as the batch has it (KeptVertex).
+ */
+static void OpenGl_SetUpVertices(void) {
+    u32 i;
+
+    OpenGl_MakeVertexArray(&gVertexArray, &gVertexBuffer);
+    OpenGl_SetInputs(gVertexInputs, sizeof(gVertexInputs) / sizeof(gVertexInputs[0]), sizeof(OpenGlVertex));
+    for (i = 0; i < RENDERER_KEPT_SETS; i++) {
+        OpenGl_MakeVertexArray(&gKeptSets[i].vertex_array, &gKeptSets[i].vertex_buffer);
+        OpenGl_SetInputs(gVertexInputs, sizeof(gVertexInputs) / sizeof(gVertexInputs[0]), sizeof(KeptVertex));
+        OpenGl_SetInputs(gMotionInputs, sizeof(gMotionInputs) / sizeof(gMotionInputs[0]), sizeof(KeptVertex));
     }
 }
 
@@ -1614,6 +1877,185 @@ static GpuFrame OpenGl_FinishPicture(void) {
     return picture;
 }
 
+static void OpenGl_StartKeeping(u32 set) {
+    gKeeping = &gKeptSets[set];
+    gKeeping->count = 0;
+    gKeeping->scale = gScale;
+}
+
+/*
+ * Whether the vertex shader can move a kept corner as it would be drawn
+ * moved. In the world or a view, a corner of a triangle in perspective: one
+ * drawn flat moves a whole pixel at a time, with its triangle's others. On
+ * the screen, one drawn at its exact position, or one that stays.
+ */
+static s32 OpenGl_CanMove(const GpuVertex *vertex, const KeptCorner *corner, Placement placement) {
+    if (corner->motion != KEPT_ON_SCREEN) {
+        return placement != PLACED_FLAT;
+    }
+    return (gPreciseGeometry && vertex->precise) || (corner->before[0] == 0 && corner->before[1] == 0);
+}
+
+/*
+ * Writes a kept vertex that moves in the world or a view (see KeptVertex),
+ * or on the screen, where the frame before drew it `drawn_across` from
+ * where it is drawn. It is written where it is kept, a field at a time:
+ * some twenty thousand are kept for a frame.
+ */
+static void OpenGl_SetKeptVertex(KeptVertex *kept, const OpenGlVertex *vertex, const KeptCorner *corner,
+                                 const GpuStyle *style, float drawn_across) {
+    kept->vertex = *vertex;
+    if (corner->motion == KEPT_ON_SCREEN) {
+        memset(kept->place_now, 0, sizeof(kept->place_now));
+        kept->place_before[0] = drawn_across;
+        kept->place_before[1] = corner->before[1];
+        kept->place_before[2] = 0.0f;
+        memset(kept->screen_scale, 0, sizeof(kept->screen_scale));
+        kept->motion = MOTION_ON_SCREEN;
+        return;
+    }
+    memcpy(kept->place_now, corner->now, sizeof(kept->place_now));
+    memcpy(kept->place_before, corner->before, sizeof(kept->place_before));
+    kept->screen_scale[0] = corner->screen_scale[0] * style->horizontal_scale;
+    kept->screen_scale[1] = corner->screen_scale[1];
+    kept->motion = corner->motion == KEPT_IN_VIEW ? MOTION_IN_VIEW : MOTION_IN_WORLD;
+}
+
+/*
+ * How far across the frame before drew a corner that was `across` from
+ * where it is: scaled as positions are (GpuStyle.horizontal_scale), about
+ * a middle that was `middle_across` from where it is.
+ */
+static float OpenGl_DrawnAcross(float across, float middle_across, const GpuStyle *style) {
+    return middle_across + (across - middle_across) * style->horizontal_scale;
+}
+
+/*
+ * How far across the middle a triangle is scaled about was in the frame
+ * before: one squeezed about its own middle takes the middle with it, as
+ * far as its corners move on average (GpuStyle.own_middle).
+ */
+static float OpenGl_MiddleAcross(const KeptCorner corners[3], const GpuStyle *style) {
+    if (!style->own_middle) {
+        return 0.0f;
+    }
+    return (corners[0].before[0] + corners[1].before[0] + corners[2].before[0]) / 3;
+}
+
+static s32 OpenGl_KeepTriangle(const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2,
+                               const KeptCorner corners[3], const GpuStyle *style) {
+    const GpuVertex *given[3] = {v0, v1, v2};
+    KeptTriangle *triangle = &gKeeping->triangles[gKeeping->count];
+    KeptVertex *kept = &gKeptVertices[gKeeping->count * 3];
+    OpenGlVertex vertices[3];
+    Placement placement = OpenGl_TriangleVertices(v0, v1, v2, style, vertices);
+    float middle_across = OpenGl_MiddleAcross(corners, style);
+    u32 i;
+
+    if (gKeeping->count == RENDERER_KEPT_TRIANGLES) {
+        return FALSE;
+    }
+    for (i = 0; i < 3; i++) {
+        if (!OpenGl_CanMove(given[i], &corners[i], placement)) {
+            return FALSE;
+        }
+    }
+    triangle->state_count = OpenGl_PrimitiveStates(style, placement, triangle->states);
+    for (i = 0; i < 3; i++) {
+        OpenGl_SetKeptVertex(&kept[i], &vertices[i], &corners[i], style,
+                             OpenGl_DrawnAcross(corners[i].before[0], middle_across, style));
+    }
+    gKeeping->count++;
+    return TRUE;
+}
+
+static s32 OpenGl_KeepRectangle(const GpuVertex *corner, s32 width, s32 height, const KeptCorner *motion,
+                                const GpuStyle *style) {
+    KeptTriangle *triangles = &gKeeping->triangles[gKeeping->count];
+    KeptVertex *kept = &gKeptVertices[gKeeping->count * 3];
+    OpenGlVertex vertices[RECTANGLE_VERTICES];
+    u32 i;
+
+    if (gKeeping->count + RENDERER_RECTANGLE_TRIANGLES > RENDERER_KEPT_TRIANGLES || motion->motion != KEPT_ON_SCREEN
+        || !OpenGl_CanMove(corner, motion, PLACED_FLAT)
+        || !OpenGl_RectangleVertices(corner, width, height, style, vertices)) {
+        return FALSE;
+    }
+    for (i = 0; i < RENDERER_RECTANGLE_TRIANGLES; i++) {
+        triangles[i].state_count = OpenGl_PrimitiveStates(style, PLACED_FLAT, triangles[i].states);
+    }
+    for (i = 0; i < RECTANGLE_VERTICES; i++) {
+        OpenGl_SetKeptVertex(&kept[i], &vertices[i], motion, style, OpenGl_DrawnAcross(motion->before[0], 0.0f, style));
+    }
+    gKeeping->count += RENDERER_RECTANGLE_TRIANGLES;
+    return TRUE;
+}
+
+static void OpenGl_FinishKeeping(void) {
+    gGl.BindBuffer(GL_ARRAY_BUFFER, gKeeping->vertex_buffer);
+    gGl.BufferData(GL_ARRAY_BUFFER, gKeeping->count * 3 * sizeof(gKeptVertices[0]), gKeptVertices, GL_DYNAMIC_DRAW);
+    gKeeping = NULL;
+}
+
+/* A batch's state as it is at the resolution scale now, kept at `scale`: its drawing area is in scaled pixels. */
+static BatchState OpenGl_StateAtScale(const BatchState *state, u32 scale) {
+    BatchState scaled = *state;
+
+    scaled.area.left = state->area.left / (s32)scale * (s32)gScale;
+    scaled.area.top = state->area.top / (s32)scale * (s32)gScale;
+    scaled.area.right = state->area.right / (s32)scale * (s32)gScale;
+    scaled.area.bottom = state->area.bottom / (s32)scale * (s32)gScale;
+    return scaled;
+}
+
+/* How many of a set's triangles from `first`, of `count`, are drawn in the one batch that `first` is. */
+static u32 OpenGl_KeptRun(const KeptSet *set, u32 first, u32 count) {
+    const KeptTriangle *triangle = &set->triangles[first];
+    u32 run = 1;
+
+    if (triangle->state_count != 1) {
+        return 1;
+    }
+    while (run < count && triangle[run].state_count == 1
+           && OpenGl_SameBatchState(&triangle[run].states[0], &triangle->states[0])) {
+        run++;
+    }
+    return run;
+}
+
+/*
+ * The batch has drawn all it holds first, so that what was drawn before
+ * these is under them, and the copy is brought up to date for whatever
+ * their textures are: a picture, which these are drawn for, is no part of
+ * video memory, so nothing they draw makes it out of date again.
+ */
+static void OpenGl_DrawKept(u32 set_index, u32 first, u32 count, const KeptMoment *moment) {
+    const KeptSet *set = &gKeptSets[set_index];
+    u32 run;
+    u32 i;
+
+    OpenGl_Flush();
+    OpenGl_FreshenCopy(0, 0, VRAM_WIDTH, VRAM_HEIGHT);
+    gGl.UseProgram(gProgram);
+    gGl.Uniform1f(gFractionLocation, moment->fraction);
+    /* By rows, which OpenGL is told to turn into its columns. */
+    gGl.UniformMatrix3fv(gCameraNowLocation, 1, GL_TRUE, moment->rotation_now);
+    gGl.UniformMatrix3fv(gCameraThenLocation, 1, GL_TRUE, moment->rotation_then);
+    gGl.Uniform3fv(gCameraStepLocation, 1, moment->camera_step);
+    gGl.Uniform1f(gFartherLocation, moment->farther);
+    gGl.BindVertexArray(set->vertex_array);
+    for (; count > 0; first += run, count -= run) {
+        const KeptTriangle *triangle = &set->triangles[first];
+
+        run = OpenGl_KeptRun(set, first, count);
+        for (i = 0; i < triangle->state_count; i++) {
+            BatchState state = OpenGl_StateAtScale(&triangle->states[i], set->scale);
+
+            OpenGl_DrawBatch(&state, first * 3, run * 3);
+        }
+    }
+}
+
 const Renderer gOpenGlRenderer = {
     "OpenGL",
     OpenGl_Init,
@@ -1629,4 +2071,9 @@ const Renderer gOpenGlRenderer = {
     OpenGl_StartPicture,
     OpenGl_DissolvePicture,
     OpenGl_FinishPicture,
+    OpenGl_StartKeeping,
+    OpenGl_KeepTriangle,
+    OpenGl_KeepRectangle,
+    OpenGl_FinishKeeping,
+    OpenGl_DrawKept,
 };

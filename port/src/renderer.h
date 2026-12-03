@@ -148,6 +148,56 @@ GpuBounds Gpu_TriangleBounds(const GpuVertex *v0, const GpuVertex *v1, const Gpu
  */
 #define RENDERER_PICTURE_SLOTS 3
 
+/*
+ * How many sets of kept triangles a renderer has (start_keeping): one for
+ * each frame the smooth motion keeps (interpolation.c) and one for what of
+ * the frame before fills past the frame shown's edges, and how many
+ * triangles a set holds.
+ */
+#define RENDERER_KEPT_SETS (RENDERER_PICTURE_SLOTS + 2)
+#define RENDERER_KEPT_TRIANGLES 12288
+
+/* How many of a set's triangles a kept rectangle is (keep_rectangle). */
+#define RENDERER_RECTANGLE_TRIANGLES 2
+
+/* How a corner of a kept triangle moves between the game's frames. */
+typedef enum KeptMotion {
+    KEPT_IN_WORLD,  /* between places in the world, as cameras see them */
+    KEPT_IN_VIEW,   /* between places in a view */
+    KEPT_ON_SCREEN, /* straight across the screen, or not at all */
+} KeptMotion;
+
+/*
+ * A corner of a kept triangle, as it moves: in the world or a view, where
+ * it is now and where it was in the frame before, the world's measured
+ * from where the frame's camera is, and how far a move across its view
+ * moves it on the screen (PreciseVertex.screen_scale); on the screen, how
+ * far across and down it was in the frame before from where it is, as
+ * `before`'s first two, which are 0 for a corner that stays.
+ */
+typedef struct KeptCorner {
+    KeptMotion motion;
+    float now[3];
+    float before[3];
+    float screen_scale[2];
+} KeptCorner;
+
+/*
+ * A moment kept triangles are drawn at: how far along from the frame
+ * before to the frame kept, and for corners in the world, the rotations of
+ * the frame's camera and of the camera at the moment (CameraPose's, by
+ * rows), and how far that camera is from the frame's. The triangles are
+ * drawn `farther` from the camera than they are, as a part of their
+ * distance: behind what is drawn at the same place.
+ */
+typedef struct KeptMoment {
+    float fraction;
+    float rotation_now[9];
+    float rotation_then[9];
+    float camera_step[3];
+    float farther;
+} KeptMoment;
+
 typedef struct Renderer {
     const char *name;
     /* Sets it up, once the window's OpenGL context is current. */
@@ -186,6 +236,29 @@ typedef struct Renderer {
     void (*start_picture)(u32 slot);
     void (*dissolve_picture)(double fraction);
     GpuFrame (*finish_picture)(void);
+    /*
+     * Triangles kept on the GPU with how their corners move, to draw at
+     * any moment between two of the game's frames without making them
+     * again (interpolation.h); NULL in a renderer that draws no pictures.
+     * Between start_keeping, which empties set `set`, and finish_keeping,
+     * keep_triangle adds a triangle to the set, in the order they are to be
+     * drawn, its corners all moving the same way; FALSE, keeping nothing,
+     * for one whose corners the renderer can't move as it would draw them
+     * moved: in the world or a view, if it wouldn't draw the triangle in
+     * perspective; on the screen, if it doesn't draw them at exact
+     * positions. keep_rectangle adds a rectangle, which moves on the screen
+     * as `motion` says, as two of the set's triangles, or FALSE likewise.
+     * draw_kept draws `count` of a set's triangles from its `first`, each
+     * where it is at the moment, as draw_triangle or draw_rectangle would
+     * draw it there.
+     */
+    void (*start_keeping)(u32 set);
+    s32 (*keep_triangle)(const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2, const KeptCorner corners[3],
+                         const GpuStyle *style);
+    s32 (*keep_rectangle)(const GpuVertex *corner, s32 width, s32 height, const KeptCorner *motion,
+                          const GpuStyle *style);
+    void (*finish_keeping)(void);
+    void (*draw_kept)(u32 set, u32 first, u32 count, const KeptMoment *moment);
 } Renderer;
 
 #ifdef DEVELOPMENT

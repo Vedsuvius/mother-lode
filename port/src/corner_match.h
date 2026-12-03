@@ -16,7 +16,10 @@
  * frame before that would be nearest it going on as it was going, as far
  * again as it had moved: an object moves far less in a frame than objects
  * of a kind stand apart, but an effect such as a shot can move more than
- * the space between it and the burst the shot before it ended in. One far
+ * the space between it and the burst the shot before it ended in. A corner
+ * of the frame before is one corner's only, the nearest to where it was
+ * going: an object whose pose jumps to one its neighbour of the kind held
+ * doesn't take the neighbour's corners for its own. One far
  * from where that one was going is new, such as a shot just fired. One
  * that has moved further than anything does in a frame was put somewhere
  * new, and isn't found; but for one the port made the only corner of its

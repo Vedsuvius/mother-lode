@@ -291,7 +291,7 @@ static void Video_Draw(s32 width, s32 height) {
 }
 
 void Video_Init(void) {
-    gProgram = Gl_CreateProgram(gVertexShader, gFragmentShader);
+    gProgram = Gl_CreateProgram(gVertexShader, NULL, gFragmentShader);
     gGl.UseProgram(gProgram);
     /* Video memory is read from texture unit 0. */
     gGl.Uniform1i(Gl_UniformLocation(gProgram, "vram"), 0);
@@ -300,7 +300,7 @@ void Video_Init(void) {
     gDisplaySizeLocation = Gl_UniformLocation(gProgram, "display_size");
     gPictureSizeLocation = Gl_UniformLocation(gProgram, "picture_size");
     gIs24BitLocation = Gl_UniformLocation(gProgram, "is_24_bit");
-    gOverlayProgram = Gl_CreateProgram(gVertexShader, gOverlayFragmentShader);
+    gOverlayProgram = Gl_CreateProgram(gVertexShader, NULL, gOverlayFragmentShader);
     gGl.UseProgram(gOverlayProgram);
     /* Overlays' pictures are read from texture unit 0 too. */
     gGl.Uniform1i(Gl_UniformLocation(gOverlayProgram, "overlay"), 0);

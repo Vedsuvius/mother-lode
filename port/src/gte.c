@@ -85,12 +85,6 @@ static const u32 gColorFlags[3] = {1u << 21, 1u << 20, 1u << 19};
 #define SCREEN_MIN -0x400
 #define SCREEN_MAX 0x3FF
 #define DIVIDE_MAX 0x1FFFF
-/*
- * The nearest the camera's plane a point is projected from, beyond the
- * GTE's limits, in the camera's units: one nearer still is taken to be this
- * near (Gte_DepthBeyond), as dividing by its depth would lose it.
- */
-#define LEAST_DEPTH (1.0 / 16)
 /* The most MAC0 holds either way without overflowing, which NCLIP's area is kept to (Gte_DrawnArea). */
 #define MAC0_MOST 0x7FFFFFFF
 /* MAC1-3 hold 44 bits inside the GTE. */
@@ -309,8 +303,8 @@ static s32 Gte_ProjectExactly(const double view[3], ScreenPoint *point) {
 }
 
 double Gte_DepthBeyond(double depth) {
-    if (fabs(depth) < LEAST_DEPTH) {
-        return depth < 0 ? -LEAST_DEPTH : LEAST_DEPTH;
+    if (fabs(depth) < GTE_LEAST_DEPTH) {
+        return depth < 0 ? -GTE_LEAST_DEPTH : GTE_LEAST_DEPTH;
     }
     return depth;
 }

@@ -19,7 +19,8 @@ You need:
 
 - Windows 10 or 11, or 64-bit Linux from 2022 or later (such as Ubuntu 22.04
   or a Steam Deck).
-- A graphics card with OpenGL 4.0.
+- A processor from about 2009 or later (one with SSE4.2), and a graphics card
+  with OpenGL 4.0.
 - An image of the North American disc (SLUS-01140): a CUE sheet with its
   BIN, a CHD, or a raw BIN, ISO or IMG. Other regions are not yet supported.
 
@@ -81,15 +82,12 @@ Windows and `~/.local/share/motherlode` on Linux.
 
 This is an early release and has not been tested in a 100% completion runthrough. Small visual glitches remain, mostly where the increased resolution or framerates take effect, in addition to some possible control related issues.
 
-
-- Some effects have jitter (shadows in some situations, explosion effects while in motion), as well as some skyboxes
+- Some effects have jitter (shadows in some situations, explosion effects while in motion)
 - Some cases where the screen squishes while opening the menu for a couple frames
 - Flickering legs on shield enemies
 - Shadows create a hole in terrain in some situations
 - Some texture warping still present in some spots
 - Skip intro still plays about a second of the intro before skipping
-- Rendering while viewing certain sections of Calbania is unintentionally capped at 30fps
-- Larger maps may render voids in the terrain when turning rapidly with KBM
 - Some models may distort at high FPS
 
 ## Reporting a problem

@@ -72,6 +72,8 @@
     X(PFNGLUNIFORM1IPROC, Uniform1i)                           \
     X(PFNGLUNIFORM1IVPROC, Uniform1iv)                         \
     X(PFNGLUNIFORM2IPROC, Uniform2i)                           \
+    X(PFNGLUNIFORM3FVPROC, Uniform3fv)                         \
+    X(PFNGLUNIFORMMATRIX3FVPROC, UniformMatrix3fv)             \
     X(PFNGLUSEPROGRAMPROC, UseProgram)                         \
     X(PFNGLVERTEXATTRIBIPOINTERPROC, VertexAttribIPointer)     \
     X(PFNGLVERTEXATTRIBPOINTERPROC, VertexAttribPointer)       \
@@ -93,8 +95,12 @@ extern GlFunctions gGl;
 /* Loads the functions from the context current on this thread. */
 void Gl_Load(void);
 
-/* Compiles and links a program from its vertex and fragment shaders' GLSL. Any error stops the port. */
-GLuint Gl_CreateProgram(const char *vertex_source, const char *fragment_source);
+/*
+ * Compiles and links a program from its vertex and fragment shaders' GLSL,
+ * with a geometry shader between them if `geometry_source` isn't NULL. Any
+ * error stops the port.
+ */
+GLuint Gl_CreateProgram(const char *vertex_source, const char *geometry_source, const char *fragment_source);
 
 /* The location of a program's uniform or vertex input; one the program doesn't use stops the port. */
 GLint Gl_UniformLocation(GLuint program, const char *name);

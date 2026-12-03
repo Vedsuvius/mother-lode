@@ -109,6 +109,13 @@ void Gte_SetPreciseGeometry(s32 precise_geometry);
 void Gte_SetFog(s32 fog);
 
 /*
+ * The nearest the camera's plane a point is projected from, beyond the
+ * GTE's limits, in the camera's units: one nearer still is taken to be this
+ * near (Gte_DepthBeyond), as dividing by its depth would lose it.
+ */
+#define GTE_LEAST_DEPTH (1.0 / 16)
+
+/*
  * The depth a position is projected at beyond the GTE's limits (see
  * PreciseVertex.beyond): its own, negative behind the camera, but a little
  * off the camera's plane if it is on it.

@@ -120,8 +120,14 @@ void Interpolation_KeepLine(const GpuVertex *from, const GpuVertex *to, const Co
                             const GpuStyle *style);
 void Interpolation_KeepFill(s32 x, s32 y, s32 width, s32 height, u16 pixel);
 
+/* How pixels get to a place in video memory: sent from RAM, or moved from elsewhere in it. */
+typedef enum TransferKind {
+    TRANSFER_LOAD,
+    TRANSFER_MOVE,
+} TransferKind;
+
 /* Pixels sent to video memory, or moved within it, which a frame drawn again can't have, or read texels from. */
-void Interpolation_NoteTransfer(s32 x, s32 y, s32 width, s32 height);
+void Interpolation_NoteTransfer(TransferKind kind, s32 x, s32 y, s32 width, s32 height);
 
 /*
  * A primitive kept of a frame that draws the picture the frame before left

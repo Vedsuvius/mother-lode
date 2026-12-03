@@ -161,9 +161,39 @@ static s32 CornerMatch_IsNew(const PreciseVertex *corner, float distance) {
 }
 
 /*
+ * Whether a corner of the frame before, going to `going`, is another
+ * corner's of this frame than `corner`, `distance` squared from there: one
+ * from the same vertex is nearer. Objects of a kind draw the same vertices,
+ * and one whose pose jumps to a pose its neighbour held, as a beak shuts
+ * beside a shut one, has its neighbour's corners of the frame before for
+ * the only ones from its vertices: taken as its own, it stretched from the
+ * neighbour between the game's frames. This frame's corners are all kept by
+ * the time one is drawn (see corner_match.h).
+ */
+static s32 CornerMatch_IsAnothers(const float going[3], const PreciseVertex *corner, u32 hash, float distance) {
+    u32 probe;
+
+    for (probe = 0; probe < MOST_PROBES; probe++) {
+        u32 slot = *CornerMatch_Slot(gThisFrame, hash, probe);
+        const Corner *other;
+
+        if (slot == FREE_SLOT) {
+            break;
+        }
+        other = CornerMatch_InSlot(gThisFrame, slot);
+        if (CornerMatch_SameVertex(other, corner) && !CornerMatch_SameCorner(other, corner)
+            && CornerMatch_SquaredDistance(going, other->place.world) < distance) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/*
  * The corner of the frame before from the same vertex, near enough to be
  * the same, or however far for the only one there is, whose place going on
- * as it was going is nearest, unless this corner is new. As it was going
+ * as it was going is nearest, and nearer this corner than any other of
+ * this frame from the vertex, unless this corner is new. As it was going
  * tells a shot from the burst where the shot before it ended, still beside
  * it.
  */
@@ -189,7 +219,8 @@ static const Corner *CornerMatch_Before(const PreciseVertex *corner, u32 hash) {
         }
         CornerMatch_Going(before, going);
         distance = CornerMatch_SquaredDistance(going, corner->world);
-        if (distance <= nearest_distance) {
+        if (distance <= nearest_distance
+            && (corner->unique || !CornerMatch_IsAnothers(going, corner, hash, distance))) {
             nearest = before;
             nearest_distance = distance;
         }

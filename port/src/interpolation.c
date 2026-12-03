@@ -136,6 +136,10 @@ typedef struct Operation {
     OperationKind kind;
     GpuVertex vertices[3];   /* a triangle's, a rectangle's corner first, or a line's two ends */
     CornerMotion motions[3]; /* how each of those moves */
+    u32 kept;                /* how many of the renderer's kept triangles it is, which the renderer moves itself */
+    s32 left_out;            /* pictures between frames leave it out (Interpolation_SettleNear) */
+    s32 see_through_before;  /* they draw it see-through, as the frame before did, with blend_before */
+    u32 blend_before;
     s32 color_changes;       /* a triangle's or rectangle's colour changed since the frame before, from color_before */
     u32 color_before;
     TexelChange texels;      /* how a triangle's texels moved since the frame before */
@@ -173,6 +177,40 @@ typedef struct TextureStart {
     s16 first[2];
 } TextureStart;
 
+/*
+ * A texture the game animates gets its next picture sent to the same place
+ * in video memory every frame or every few, as the water in Calbania
+ * island's tanks does, 16 by 32 pixels at (944, 416) every frame. Pixels
+ * that go where the same rectangle of them went the same way (TransferKind)
+ * this many frames ago or less are taken to be one, and don't stop a frame
+ * that reads them as texels being drawn again (Interpolation_NoteTransfer):
+ * they did, and wherever the water was in view no pictures were drawn
+ * between the game's frames. A guess at how slow an animation can be; the
+ * pause screen's transfers over textures, which must stop it, are a move
+ * as it starts and a load as it ends.
+ */
+#define ANIMATION_FRAMES_APART_MOST 8
+
+/* How many of the latest transfers' places are kept to tell a repeated one by. */
+#define TRANSFERS_KEPT 16
+
+/* Where pixels went into video memory, and during which frame, as the frames started are counted. */
+typedef struct Transfer {
+    TransferKind kind;
+    s32 x;
+    s32 y;
+    s32 width;
+    s32 height;
+    u32 frame_number;
+} Transfer;
+
+/*
+ * The most of a frame's triangles with a corner near the camera that are
+ * listed for the next frame to find its own among. A guess at plenty: a
+ * turn through the houses of Calbania's village listed 43 at most.
+ */
+#define NEAR_TRIANGLES_MOST 1024
+
 /* How far the exact camera moved from one frame to the next, in the camera's units, and turned, in radians. */
 typedef struct CameraMove {
     double step;
@@ -199,6 +237,9 @@ typedef struct Frame {
     u16 texel_cells[TEXEL_CELL_ROWS];
     u32 count;
     Operation operations[OPERATIONS_MOST];
+    /* which of its triangles have a corner near the camera, if no more than can be listed */
+    u32 near_count;
+    u32 near[NEAR_TRIANGLES_MOST];
 } Frame;
 
 /*
@@ -212,6 +253,12 @@ typedef struct Moment {
     CameraPose exact_now;
     CameraPose exact_then;
 } Moment;
+
+/* A triangle of the frame before that the frame shown lacks past its edges (Interpolation_FindPastEdges). */
+typedef struct PastEdge {
+    u32 operation; /* which of the frame before's */
+    s32 kept;      /* the renderer keeps it, and moves it itself (Interpolation_KeepPastEdges) */
+} PastEdge;
 
 /* A rotation as a unit quaternion: one turns smoothly into another by slerp. */
 typedef struct Quaternion {
@@ -234,12 +281,15 @@ static double gShownLength;
  * The triangles of the frame before that the frame shown lacks past its
  * edges, as indices into its operations (Interpolation_FindPastEdges).
  */
-static u32 gPastEdges[OPERATIONS_MOST];
+static PastEdge gPastEdges[OPERATIONS_MOST];
 static u32 gPastEdgeCount;
 static const Camera *gGameCamera;
 static TextureStart gTextureStarts[TEXTURE_STARTS_KEPT];
 static u32 gTextureStartCount;
 static u32 gNextTextureStart; /* the one to make anew when they are all taken: the one made longest ago */
+static Transfer gTransfers[TRANSFERS_KEPT];
+static u32 gTransferCount;
+static u32 gNextTransfer; /* the one to note anew when they are all taken: the one noted longest ago */
 
 void Interpolation_Init(void) {
     gGameCamera = Memory_HostAddress(Symbols_AddressOf("gCamera"));
@@ -376,6 +426,22 @@ static void Interpolation_Spoil(s32 x, s32 y, s32 width, s32 height) {
     for (i = 0; i < FRAMES; i++) {
         if (Interpolation_Overlap(&gFrames[i], x, y, width, height)
             || Interpolation_ReadsTexelsIn(&gFrames[i], x, y, width, height)) {
+            gFrames[i].drawable = FALSE;
+        }
+    }
+}
+
+/*
+ * The next picture of a texture the game animates went into video memory:
+ * a frame that reads its texels can still be drawn again, and shows the
+ * texture's next picture a moment early, which nothing gives away. Only a
+ * frame it went over is spoiled.
+ */
+static void Interpolation_SpoilDrawnOver(s32 x, s32 y, s32 width, s32 height) {
+    u32 i;
+
+    for (i = 0; i < FRAMES; i++) {
+        if (Interpolation_Overlap(&gFrames[i], x, y, width, height)) {
             gFrames[i].drawable = FALSE;
         }
     }
@@ -713,8 +779,45 @@ void Interpolation_KeepFill(s32 x, s32 y, s32 width, s32 height, u16 pixel) {
     operation->pixel = pixel;
 }
 
-void Interpolation_NoteTransfer(s32 x, s32 y, s32 width, s32 height) {
-    Interpolation_Spoil(x, y, width, height);
+/*
+ * Whether pixels went the same way to exactly this place a few frames ago
+ * or less; either way, notes that they go there now.
+ */
+static s32 Interpolation_IsRepeatedTransfer(TransferKind kind, s32 x, s32 y, s32 width, s32 height) {
+    Transfer *transfer;
+    s32 repeated;
+    u32 i;
+
+    for (i = 0; i < gTransferCount; i++) {
+        transfer = &gTransfers[i];
+        if (transfer->kind == kind && transfer->x == x && transfer->y == y && transfer->width == width
+            && transfer->height == height) {
+            repeated = gFramesStarted - transfer->frame_number <= ANIMATION_FRAMES_APART_MOST;
+            transfer->frame_number = gFramesStarted;
+            return repeated;
+        }
+    }
+    if (gTransferCount < TRANSFERS_KEPT) {
+        transfer = &gTransfers[gTransferCount++];
+    } else {
+        transfer = &gTransfers[gNextTransfer];
+        gNextTransfer = (gNextTransfer + 1) % TRANSFERS_KEPT;
+    }
+    transfer->kind = kind;
+    transfer->x = x;
+    transfer->y = y;
+    transfer->width = width;
+    transfer->height = height;
+    transfer->frame_number = gFramesStarted;
+    return FALSE;
+}
+
+void Interpolation_NoteTransfer(TransferKind kind, s32 x, s32 y, s32 width, s32 height) {
+    if (Interpolation_IsRepeatedTransfer(kind, x, y, width, height)) {
+        Interpolation_SpoilDrawnOver(x, y, width, height);
+    } else {
+        Interpolation_Spoil(x, y, width, height);
+    }
 }
 
 void Interpolation_NoteDissolving(const GpuStyle *style) {
@@ -1294,9 +1397,20 @@ static s32 Interpolation_AreaSide(s32 before, s32 now, double fraction) {
     return lround(before + (now - before) * fraction);
 }
 
+/* An operation's style in pictures between frames: see-through if the frame before drew it so (Interpolation_SettleNear). */
+static GpuStyle Interpolation_StyleBetween(const Operation *operation) {
+    GpuStyle style = operation->style;
+
+    if (operation->see_through_before) {
+        style.semi_transparent = TRUE;
+        style.semi_mode = operation->blend_before;
+    }
+    return style;
+}
+
 /* An operation's style at the moment: its drawing area part of the way from where it was, if it moved. */
 static GpuStyle Interpolation_StyleAt(const Operation *operation, const Moment *moment) {
-    GpuStyle style = operation->style;
+    GpuStyle style = Interpolation_StyleBetween(operation);
 
     style.area_left = Interpolation_AreaSide(style.area_before.left, style.area_left, moment->fraction);
     style.area_top = Interpolation_AreaSide(style.area_before.top, style.area_top, moment->fraction);
@@ -1490,16 +1604,22 @@ static void Interpolation_ToShown(GpuVertex *vertex) {
 
 /*
  * A corner of a triangle of the frame before, as the frame shown's picture
- * has it, where `moment` sees it: FALSE if it doesn't stand still, or is
- * too near the camera to move.
+ * has it, where `moment` sees it: FALSE if it doesn't stand still. One
+ * nearer the camera than the GTE projects exactly, or behind it, as a
+ * corner of a hillside beside the camera is once the camera has turned
+ * from it, is put where the GTE would but for its limits, for the renderer
+ * to cut its triangle off near the camera (Interpolation_OffsetBeyond).
  */
 static s32 Interpolation_MoveCornerBefore(const Operation *operation, u32 corner, const Moment *moment,
                                           GpuVertex *moved) {
+    const CornerMotion *motion = &operation->motions[corner];
     float offset[3];
 
-    if (!Interpolation_StandsStill(operation, &operation->motions[corner])
-        || !Interpolation_Offset(&operation->motions[corner], moment, offset)) {
+    if (!Interpolation_StandsStill(operation, motion)) {
         return FALSE;
+    }
+    if (!Interpolation_Offset(motion, moment, offset)) {
+        Interpolation_OffsetBeyond(motion, moment, offset);
     }
     *moved = operation->vertices[corner];
     Interpolation_ToShown(moved);
@@ -1519,20 +1639,31 @@ static s32 Interpolation_MoveBefore(const Operation *operation, const Moment *mo
     return TRUE;
 }
 
-/* The edges of the frame shown that a corner lies past, or no further inside than EDGE_SLACK. */
+/*
+ * The edges of the frame shown that a corner lies past, or no further
+ * inside than EDGE_SLACK. Behind the camera, at a negative depth, a
+ * corner's place on the screen is mirrored through the screen's middle: it
+ * is past an edge when that place is on the screen's side of the edge, so
+ * past both of two opposite edges when it is between them.
+ */
 static u32 Interpolation_EdgesPast(const GpuVertex *corner) {
+    s32 behind = corner->depth < 0;
+    s32 before_left = corner->precise_x < gShown->x + EDGE_SLACK;
+    s32 after_right = corner->precise_x > gShown->x + gShown->width - EDGE_SLACK;
+    s32 above_top = corner->precise_y < gShown->y + EDGE_SLACK;
+    s32 below_bottom = corner->precise_y > gShown->y + gShown->height - EDGE_SLACK;
     u32 edges = 0;
 
-    if (corner->precise_x < gShown->x + EDGE_SLACK) {
+    if (before_left != behind) {
         edges |= EDGE_LEFT;
     }
-    if (corner->precise_x > gShown->x + gShown->width - EDGE_SLACK) {
+    if (after_right != behind) {
         edges |= EDGE_RIGHT;
     }
-    if (corner->precise_y < gShown->y + EDGE_SLACK) {
+    if (above_top != behind) {
         edges |= EDGE_TOP;
     }
-    if (corner->precise_y > gShown->y + gShown->height - EDGE_SLACK) {
+    if (below_bottom != behind) {
         edges |= EDGE_BOTTOM;
     }
     return edges;
@@ -1591,8 +1722,404 @@ static void Interpolation_FindPastEdges(void) {
     shown = Interpolation_SeenFrom(&gShown->exact_camera);
     for (i = 0; i < gBefore->count; i++) {
         if (Interpolation_PastAnEdge(&gBefore->operations[i], &shown)) {
-            gPastEdges[gPastEdgeCount++] = i;
+            gPastEdges[gPastEdgeCount].operation = i;
+            gPastEdges[gPastEdgeCount].kept = FALSE;
+            gPastEdgeCount++;
         }
+    }
+}
+
+/*
+ * Whether nothing about an operation changes between frames but where it
+ * is: not its colour, its texels or its drawing area. The renderer can
+ * keep such a triangle or rectangle and move it itself
+ * (Renderer.keep_triangle), if its corners move in a way it knows.
+ */
+static s32 Interpolation_OnlyMoves(const Operation *operation) {
+    const GpuStyle *style = &operation->style;
+
+    return !operation->color_changes && operation->texels != TEXELS_SCROLLED
+        && style->area_before.left == style->area_left && style->area_before.top == style->area_top
+        && style->area_before.right == style->area_right && style->area_before.bottom == style->area_bottom;
+}
+
+/* Whether an operation is a triangle whose every corner moves between places in the world or a view. */
+static s32 Interpolation_IsOfWorld(const Operation *operation) {
+    u32 corner;
+
+    if (operation->kind != OPERATION_TRIANGLE) {
+        return FALSE;
+    }
+    for (corner = 0; corner < 3; corner++) {
+        const CornerMotion *motion = &operation->motions[corner];
+
+        if (!motion->known || motion->flat || motion->on_screen) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/* Whether a triangle is plain: it only moves, each corner between places in the world or a view. */
+static s32 Interpolation_IsPlain(const Operation *operation) {
+    return Interpolation_IsOfWorld(operation) && Interpolation_OnlyMoves(operation);
+}
+
+/*
+ * How a plain triangle's corner moves, for the renderer: between its
+ * places in the world, measured from the frame shown's exact camera, so
+ * that the numbers are small enough for the GPU's floats, if the exact
+ * camera sees it and moves (see Interpolation_Views); else between its
+ * places in the game camera's view.
+ */
+static KeptCorner Interpolation_KeptCorner(const CornerMotion *motion, s32 exact_camera_moves) {
+    const CornerPlace *before = motion->seen_before ? &motion->before : &motion->now;
+    s32 in_view = !(motion->from_exact_camera && exact_camera_moves);
+    KeptCorner corner;
+    u32 i;
+
+    corner.motion = in_view ? KEPT_IN_VIEW : KEPT_IN_WORLD;
+    for (i = 0; i < 3; i++) {
+        double camera = in_view ? 0.0 : gShown->exact_camera.place[i];
+
+        corner.now[i] = (in_view ? motion->now.view[i] : motion->now.world[i]) - camera;
+        corner.before[i] = (in_view ? before->view[i] : before->world[i]) - camera;
+    }
+    memcpy(corner.screen_scale, motion->screen_scale, sizeof(corner.screen_scale));
+    return corner;
+}
+
+/* Which of the renderer's sets of kept triangles is a frame's. */
+static u32 Interpolation_KeptSet(const Frame *frame) {
+    return frame - gFrames;
+}
+
+/*
+ * How much farther from the camera than they are, as a part of their
+ * distance, the renderer draws the frame before's triangles it keeps. A
+ * surface that both frames have is worked out from each frame's own
+ * corners, and comes out a hair apart, in depth too. Whichever was nearer
+ * at a pixel won it, and the frame before's, drawn by depth alone, showed
+ * pieces of the ground that the game's order covers: a speckle on the
+ * cliffs of Calbania's plains. This far back, the frame shown's is always
+ * the nearer. A guess, as much as the ground's own pieces are allowed
+ * (the OpenGL renderer's GROUND_TIE).
+ */
+#define BEFORE_FARTHER (1.0f / 256)
+
+/* The renderer's set for the frame before's triangles that fill past the frame shown's edges: the one after the frames'. */
+#define PAST_EDGE_SET FRAMES
+
+/*
+ * How a corner of the frame before that stands still is seen from another
+ * camera, for the renderer: at its one place in the world, measured from
+ * the frame before's exact camera.
+ */
+static KeptCorner Interpolation_StillCorner(const CornerMotion *motion) {
+    KeptCorner corner;
+    u32 i;
+
+    corner.motion = KEPT_IN_WORLD;
+    for (i = 0; i < 3; i++) {
+        corner.now[i] = motion->now.world[i] - gBefore->exact_camera.place[i];
+        corner.before[i] = corner.now[i];
+    }
+    memcpy(corner.screen_scale, motion->screen_scale, sizeof(corner.screen_scale));
+    return corner;
+}
+
+/*
+ * How a triangle of the frame before is drawn in the frame shown's
+ * picture, past its edges: in that frame's display buffer, as a thing of
+ * the world (see Interpolation_DrawBefore).
+ */
+static GpuStyle Interpolation_StyleBefore(const Operation *operation) {
+    GpuStyle style = operation->style;
+
+    style.of_ground = FALSE;
+    style.area_left += gShown->x - gBefore->x;
+    style.area_right += gShown->x - gBefore->x;
+    style.area_top += gShown->y - gBefore->y;
+    style.area_bottom += gShown->y - gBefore->y;
+    return style;
+}
+
+/*
+ * Has the renderer keep the triangles of the frame before that fill past
+ * the frame shown's edges, as the frame before drew them: each picture
+ * then has the renderer see them from its moment's camera, as it does the
+ * frame shown's own (Interpolation_KeepShown), so that the two are worked
+ * out alike where one lies on the other. One the renderer doesn't keep is
+ * made again for each picture.
+ */
+static void Interpolation_KeepPastEdges(void) {
+    const Renderer *renderer = Interpolation_Renderer();
+    GpuVertex vertices[3];
+    KeptCorner corners[3];
+    GpuStyle style;
+    u32 i;
+    u32 corner;
+
+    if (renderer == NULL || gPastEdgeCount == 0) {
+        return;
+    }
+    renderer->start_keeping(PAST_EDGE_SET);
+    for (i = 0; i < gPastEdgeCount; i++) {
+        const Operation *operation = &gBefore->operations[gPastEdges[i].operation];
+
+        for (corner = 0; corner < 3; corner++) {
+            vertices[corner] = operation->vertices[corner];
+            Interpolation_ToShown(&vertices[corner]);
+            corners[corner] = Interpolation_StillCorner(&operation->motions[corner]);
+        }
+        style = Interpolation_StyleBefore(operation);
+        gPastEdges[i].kept = renderer->keep_triangle(&vertices[0], &vertices[1], &vertices[2], corners, &style);
+    }
+    renderer->finish_keeping();
+}
+
+/*
+ * Whether a triangle or rectangle is placed on the screen and only moves
+ * there, or stays: every corner moves on the screen alone, as the snow's
+ * and a sky's do, or none can move, as the HUD's.
+ */
+static s32 Interpolation_IsOnScreen(const Operation *operation) {
+    u32 corners = operation->kind == OPERATION_TRIANGLE ? 3 : 1;
+    u32 known = 0;
+    u32 on_screen = 0;
+    u32 corner;
+
+    if ((operation->kind != OPERATION_TRIANGLE && operation->kind != OPERATION_RECTANGLE)
+        || !Interpolation_OnlyMoves(operation)) {
+        return FALSE;
+    }
+    for (corner = 0; corner < corners; corner++) {
+        known += operation->motions[corner].known != 0;
+        on_screen += operation->motions[corner].known && operation->motions[corner].on_screen;
+    }
+    return known == 0 || on_screen == corners;
+}
+
+/* How a corner that moves on the screen alone, or can't move, moves, for the renderer. */
+static KeptCorner Interpolation_ScreenCorner(const CornerMotion *motion) {
+    KeptCorner corner = {0};
+
+    corner.motion = KEPT_ON_SCREEN;
+    if (motion->known) {
+        corner.before[0] = motion->screen_before[0];
+        corner.before[1] = motion->screen_before[1];
+    }
+    return corner;
+}
+
+/* Has the renderer keep a plain triangle: how many of its kept triangles that is, 0 if it doesn't. */
+static u32 Interpolation_KeepPlain(const Renderer *renderer, const Operation *operation, s32 exact_camera_moves) {
+    KeptCorner corners[3];
+    GpuStyle style = Interpolation_StyleBetween(operation);
+    u32 corner;
+
+    for (corner = 0; corner < 3; corner++) {
+        corners[corner] = Interpolation_KeptCorner(&operation->motions[corner], exact_camera_moves);
+    }
+    return renderer->keep_triangle(&operation->vertices[0], &operation->vertices[1], &operation->vertices[2], corners,
+                                   &style)
+               ? 1
+               : 0;
+}
+
+/*
+ * Has the renderer keep a triangle or rectangle placed on the screen, as
+ * a picture at the frame shown's own moment would draw it, where it has
+ * nothing left to move: how many of the renderer's kept triangles that
+ * is, 0 if it doesn't.
+ */
+static u32 Interpolation_KeepOnScreen(const Renderer *renderer, const Operation *operation) {
+    Moment shown = {0};
+    GpuVertex vertices[3];
+    KeptCorner corners[3];
+    GpuStyle style;
+    u32 corner;
+
+    shown.fraction = 1;
+    if (operation->kind == OPERATION_RECTANGLE) {
+        vertices[0] = Interpolation_RectangleCorner(operation, &shown);
+        corners[0] = Interpolation_ScreenCorner(&operation->motions[0]);
+        return renderer->keep_rectangle(&vertices[0], operation->width, operation->height, &corners[0],
+                                        &operation->style)
+                   ? RENDERER_RECTANGLE_TRIANGLES
+                   : 0;
+    }
+    Interpolation_MoveTriangle(operation, &shown, vertices, &style);
+    for (corner = 0; corner < 3; corner++) {
+        corners[corner] = Interpolation_ScreenCorner(&operation->motions[corner]);
+    }
+    return renderer->keep_triangle(&vertices[0], &vertices[1], &vertices[2], corners, &style) ? 1 : 0;
+}
+
+/*
+ * Whether a corner at a depth is near the camera: nearer than the GTE
+ * projects exactly, half its distance to the screen. So near, a wall can
+ * cover the screen.
+ */
+static s32 Interpolation_IsNear(const CornerMotion *motion, double depth) {
+    return depth * 2 <= motion->screen_scale[1];
+}
+
+/*
+ * Which side of a triangle a camera is on, from where it sees the three
+ * corners: above 0 on one side, below on the other.
+ */
+static double Interpolation_Side(double views[3][3]) {
+    const double *a = views[0];
+    const double *b = views[1];
+    const double *c = views[2];
+
+    return a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2])
+         + a[2] * (b[0] * c[1] - b[1] * c[0]);
+}
+
+/* Whether an operation is a triangle of the world with a corner near the camera in its own frame. */
+static s32 Interpolation_HasNearCorner(const Operation *operation) {
+    u32 corner;
+
+    if (!Interpolation_IsOfWorld(operation)) {
+        return FALSE;
+    }
+    for (corner = 0; corner < 3; corner++) {
+        if (Interpolation_IsNear(&operation->motions[corner], operation->motions[corner].now.view[2])) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* Lists the frame shown's triangles with a corner near the camera, for the next frame to find its own among. */
+static void Interpolation_ListNear(void) {
+    u32 i;
+
+    gShown->near_count = 0;
+    for (i = 0; i < gShown->count && gShown->near_count < NEAR_TRIANGLES_MOST; i++) {
+        if (Interpolation_HasNearCorner(&gShown->operations[i])) {
+            gShown->near[gShown->near_count++] = i;
+        }
+    }
+}
+
+/* Whether a triangle of the frame before is one of the frame shown as it was then: its corners were at the same places. */
+static s32 Interpolation_IsTwin(const Operation *before, const Operation *shown) {
+    u32 corner;
+
+    for (corner = 0; corner < 3; corner++) {
+        if (!shown->motions[corner].seen_before
+            || memcmp(shown->motions[corner].before.world, before->motions[corner].now.world,
+                      sizeof(before->motions[corner].now.world)) != 0) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/* The triangle near the camera in the frame before that one of the frame shown was then, or NULL. */
+static const Operation *Interpolation_TwinBefore(const Operation *shown) {
+    u32 i;
+
+    for (i = 0; i < gBefore->near_count; i++) {
+        const Operation *before = &gBefore->operations[gBefore->near[i]];
+
+        if (Interpolation_IsTwin(before, shown)) {
+            return before;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * Settles how pictures between frames draw a triangle of the frame shown
+ * that is near the camera now or was in the frame before, where it can
+ * cover much of the screen. The camera swings through the houses of
+ * Calbania's village as Mega Man turns beside them, and a wall it passed
+ * flashed across the screen for a picture:
+ *
+ * - One the camera is on the other side of than it was is left out. The
+ *   game draws a wall from its front alone, so the frame before didn't
+ *   draw it, and moved back to where it was then it showed from behind.
+ * - One the frame before drew see-through is drawn so. The game fades a
+ *   wall the camera comes close to, and draws it solid again once it is
+ *   past, at the screen's edge: solid, moved back across the screen, it
+ *   hid what the frame before showed through it.
+ */
+static void Interpolation_SettleNear(Operation *operation, const Moment *start) {
+    double views_now[3][3];
+    double views_before[3][3];
+    const Operation *twin;
+    s32 near = FALSE;
+    u32 corner;
+
+    if (!Interpolation_IsOfWorld(operation)) {
+        return;
+    }
+    for (corner = 0; corner < 3; corner++) {
+        const CornerMotion *motion = &operation->motions[corner];
+
+        Interpolation_Views(motion, start, views_now[corner], views_before[corner]);
+        near |= Interpolation_IsNear(motion, views_now[corner][2])
+             || Interpolation_IsNear(motion, views_before[corner][2]);
+    }
+    if (!near) {
+        return;
+    }
+    if (Interpolation_Side(views_now) * Interpolation_Side(views_before) < 0) {
+        operation->left_out = TRUE;
+        return;
+    }
+    twin = Interpolation_TwinBefore(operation);
+    if (twin != NULL && twin->style.semi_transparent && !operation->style.semi_transparent) {
+        operation->see_through_before = TRUE;
+        operation->blend_before = twin->style.semi_mode;
+    }
+}
+
+/*
+ * Has the renderer keep what of the frame shown it can move itself, its
+ * plain triangles and what is placed on the screen, if pictures are to be
+ * drawn between it and the frame before: each such picture then draws
+ * those where they are at its moment from what the renderer keeps, rather
+ * than make each again (Interpolation_MoveTriangle), which took most of a
+ * picture's time.
+ */
+static void Interpolation_KeepShown(void) {
+    const Renderer *renderer = Interpolation_Renderer();
+    s32 exact_camera_moves = gBefore != NULL && gBefore->has_exact_camera && gShown->has_exact_camera;
+    s32 keeps = renderer != NULL && gBefore != NULL && gShownMoves && !gShown->dissolves
+             && !(exact_camera_moves && Interpolation_CameraCut());
+    Moment start;
+    u32 i;
+
+    Interpolation_ListNear();
+    if (keeps) {
+        Interpolation_MomentAt(0.0, &start);
+        renderer->start_keeping(Interpolation_KeptSet(gShown));
+    }
+    for (i = 0; i < gShown->count; i++) {
+        Operation *operation = &gShown->operations[i];
+
+        operation->kept = 0;
+        operation->left_out = FALSE;
+        operation->see_through_before = FALSE;
+        if (keeps) {
+            Interpolation_SettleNear(operation, &start);
+        }
+        if (operation->left_out) {
+            continue;
+        }
+        if (keeps && Interpolation_IsPlain(operation)) {
+            operation->kept = Interpolation_KeepPlain(renderer, operation, exact_camera_moves);
+        } else if (keeps && Interpolation_IsOnScreen(operation)) {
+            operation->kept = Interpolation_KeepOnScreen(renderer, operation);
+        }
+    }
+    if (keeps) {
+        renderer->finish_keeping();
     }
 }
 
@@ -1626,6 +2153,28 @@ void Interpolation_ShowDisplay(const GpuDisplay *display, double seconds) {
     gShownMoves = Interpolation_Moves(frame);
     gShownSeconds = seconds;
     Interpolation_FindPastEdges();
+    Interpolation_KeepPastEdges();
+    Interpolation_KeepShown();
+}
+
+/* A moment as the renderer takes it, for the triangles it keeps. */
+static KeptMoment Interpolation_KeptMoment(const Moment *moment) {
+    KeptMoment kept = {0};
+    u32 row;
+    u32 column;
+
+    kept.fraction = moment->fraction;
+    if (!moment->exact_camera_moves) {
+        return kept;
+    }
+    for (row = 0; row < 3; row++) {
+        for (column = 0; column < 3; column++) {
+            kept.rotation_now[row * 3 + column] = moment->exact_now.rotation[row][column];
+            kept.rotation_then[row * 3 + column] = moment->exact_then.rotation[row][column];
+        }
+        kept.camera_step[row] = moment->exact_then.place[row] - moment->exact_now.place[row];
+    }
+    return kept;
 }
 
 /* Whether an operation draws the world: a triangle with a corner in the world. */
@@ -1641,6 +2190,22 @@ static s32 Interpolation_InWorld(const Operation *operation) {
     return FALSE;
 }
 
+/* The triangles the renderer keeps that are next to draw: a run of a set's, one after another in the frame. */
+typedef struct KeptRun {
+    u32 set;
+    u32 first;
+    u32 count;
+} KeptRun;
+
+/* Draws a run of kept triangles, if there are any in it, and starts the next after it. */
+static void Interpolation_DrawKeptRun(const Renderer *renderer, KeptRun *run, const KeptMoment *moment) {
+    if (run->count > 0) {
+        renderer->draw_kept(run->set, run->first, run->count, moment);
+        run->first += run->count;
+        run->count = 0;
+    }
+}
+
 /*
  * Draws the triangles of the frame before that the frame shown lacks past
  * its edges, where the camera sees them at the moment, as things of the
@@ -1648,36 +2213,44 @@ static s32 Interpolation_InWorld(const Operation *operation) {
  * only where it is nearer, so they show where it has nothing, such as the
  * ground and the buildings the camera moved away from. Drawn as ground,
  * the frame shown's ground would cover them in the game's order, however
- * far behind them it is.
+ * far behind them it is. Those the renderer keeps are drawn from there, a
+ * run at a time, among the others, in the frame before's order.
  */
 static void Interpolation_DrawBefore(const Renderer *renderer, const Moment *moment) {
     Moment then = Interpolation_SeenFrom(&moment->exact_then);
+    KeptMoment kept_then = Interpolation_KeptMoment(&then);
+    KeptRun kept = {PAST_EDGE_SET, 0, 0};
     GpuVertex moved[3];
     GpuStyle style;
     u32 i;
 
+    kept_then.farther = BEFORE_FARTHER;
     for (i = 0; i < gPastEdgeCount; i++) {
-        const Operation *operation = &gBefore->operations[gPastEdges[i]];
+        const Operation *operation = &gBefore->operations[gPastEdges[i].operation];
 
-        if (!Interpolation_MoveBefore(operation, &then, moved)) {
+        if (gPastEdges[i].kept) {
+            kept.count++;
             continue;
         }
-        style = operation->style;
-        style.of_ground = FALSE;
-        style.area_left += gShown->x - gBefore->x;
-        style.area_right += gShown->x - gBefore->x;
-        style.area_top += gShown->y - gBefore->y;
-        style.area_bottom += gShown->y - gBefore->y;
-        renderer->draw_triangle(&moved[0], &moved[1], &moved[2], &style);
+        Interpolation_DrawKeptRun(renderer, &kept, &kept_then);
+        if (Interpolation_MoveBefore(operation, &then, moved)) {
+            style = Interpolation_StyleBefore(operation);
+            renderer->draw_triangle(&moved[0], &moved[1], &moved[2], &style);
+        }
     }
+    Interpolation_DrawKeptRun(renderer, &kept, &kept_then);
 }
 
 /*
  * Draws the frame shown again, into its picture, at the moment, with the
  * frame before's world under its own; or, if it dissolves, the picture it
- * started from that much of the way to its own.
+ * started from that much of the way to its own. The triangles the renderer
+ * keeps are drawn from there, a run at a time, between the operations
+ * drawn here, in the frame's order.
  */
 static void Interpolation_Draw(const Renderer *renderer, const Moment *moment) {
+    KeptMoment kept_moment = Interpolation_KeptMoment(moment);
+    KeptRun kept = {Interpolation_KeptSet(gShown), 0, 0};
     s32 before_drawn = gPastEdgeCount == 0;
     GpuVertex moved[3];
     GpuVertex corner;
@@ -1693,9 +2266,18 @@ static void Interpolation_Draw(const Renderer *renderer, const Moment *moment) {
         const Operation *operation = &gShown->operations[i];
 
         if (!before_drawn && Interpolation_InWorld(operation)) {
+            Interpolation_DrawKeptRun(renderer, &kept, &kept_moment);
             Interpolation_DrawBefore(renderer, moment);
             before_drawn = TRUE;
         }
+        if (operation->kept > 0) {
+            kept.count += operation->kept;
+            continue;
+        }
+        if (operation->left_out) {
+            continue;
+        }
+        Interpolation_DrawKeptRun(renderer, &kept, &kept_moment);
         switch (operation->kind) {
         case OPERATION_TRIANGLE:
             Interpolation_MoveTriangle(operation, moment, moved, &style);
@@ -1714,6 +2296,7 @@ static void Interpolation_Draw(const Renderer *renderer, const Moment *moment) {
             break;
         }
     }
+    Interpolation_DrawKeptRun(renderer, &kept, &kept_moment);
 }
 
 s32 Interpolation_Picture(double seconds, GpuFrame *picture) {

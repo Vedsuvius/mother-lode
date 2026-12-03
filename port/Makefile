@@ -20,7 +20,7 @@ PYTHON := python3
 # the folder the player's files are kept in.
 TITLE   := Mother Lode
 NAME    := motherlode
-VERSION := 0.2.0
+VERSION := 0.2.1
 
 # A development build also has the software renderer, and F2 to switch to
 # it, to compare the two, and its window's title says how the GPU is
@@ -65,6 +65,12 @@ CFLAGS   += -fms-extensions
 # takes about a quarter off the time the game's work takes.
 LTO      := -flto
 CFLAGS   += $(LTO)
+# Built for processors with SSE4.2, as those since about 2009 have, and with
+# the maths functions free not to set errno, which nothing reads: rounding
+# and square roots, which drawing a triangle is full of, are then single
+# instructions rather than calls, about a fifth off the time a picture
+# drawn between the game's frames takes. main says so on an older processor.
+CFLAGS   += -march=x86-64-v2 -fno-math-errno
 
 # SDL3 opens the window and reads the controllers and plays the sound. Linux
 # has it as a package. For Windows it is downloaded on first use, in the

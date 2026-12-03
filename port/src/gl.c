@@ -39,24 +39,30 @@ static GLuint Gl_CompileShader(GLenum type, const char *source) {
     return shader;
 }
 
-GLuint Gl_CreateProgram(const char *vertex_source, const char *fragment_source) {
+/* Compiles a shader into a program. The program keeps what it needs: deleting the shader frees it along with it. */
+static void Gl_AddShader(GLuint program, GLenum type, const char *source) {
+    GLuint shader = Gl_CompileShader(type, source);
+
+    gGl.AttachShader(program, shader);
+    gGl.DeleteShader(shader);
+}
+
+GLuint Gl_CreateProgram(const char *vertex_source, const char *geometry_source, const char *fragment_source) {
     GLuint program = gGl.CreateProgram();
-    GLuint vertex_shader = Gl_CompileShader(GL_VERTEX_SHADER, vertex_source);
-    GLuint fragment_shader = Gl_CompileShader(GL_FRAGMENT_SHADER, fragment_source);
     GLint linked;
     char log[INFO_LOG_SIZE];
 
-    gGl.AttachShader(program, vertex_shader);
-    gGl.AttachShader(program, fragment_shader);
+    Gl_AddShader(program, GL_VERTEX_SHADER, vertex_source);
+    if (geometry_source != NULL) {
+        Gl_AddShader(program, GL_GEOMETRY_SHADER, geometry_source);
+    }
+    Gl_AddShader(program, GL_FRAGMENT_SHADER, fragment_source);
     gGl.LinkProgram(program);
     gGl.GetProgramiv(program, GL_LINK_STATUS, &linked);
     if (!linked) {
         gGl.GetProgramInfoLog(program, sizeof(log), NULL, log);
         Port_Fatal("a shader program doesn't link:\n%s", log);
     }
-    /* The program keeps what it needs: deleting the shaders now frees them along with it. */
-    gGl.DeleteShader(vertex_shader);
-    gGl.DeleteShader(fragment_shader);
     return program;
 }
 

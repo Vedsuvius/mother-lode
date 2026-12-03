@@ -121,6 +121,16 @@ static void Main_FindUserFiles(void) {
     SDL_free(folder);
 }
 
+/*
+ * The port is built for processors with SSE4.2 (-march in the Makefile). On
+ * an older one it says so, rather than stop at the first such instruction.
+ */
+static void Main_CheckProcessor(void) {
+    if (!SDL_HasSSE42()) {
+        Port_Fatal("this processor is too old: it needs SSE4.2, which processors since about 2009 have");
+    }
+}
+
 int main(int argument_count, char **arguments) {
     Cpu *main_thread;
 
@@ -129,6 +139,7 @@ int main(int argument_count, char **arguments) {
         return EXIT_FAILURE;
     }
 
+    Main_CheckProcessor();
     Platform_Init();
     Main_FindUserFiles();
     Settings_Load(gSettingsPath);

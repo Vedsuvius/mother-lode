@@ -1111,7 +1111,7 @@ void Gpu_Fill(s32 x, s32 y, s32 width, s32 height, u32 color) {
 void Gpu_LoadImage(s32 x, s32 y, s32 width, s32 height, const u16 *pixels) {
     VramWrites_Note(x, y, width, height);
     Widescreen_NoteLoad(x, y);
-    Interpolation_NoteTransfer(x, y, width, height);
+    Interpolation_NoteTransfer(TRANSFER_LOAD, x, y, width, height);
     gRenderer->load_image(x, y, width, height, pixels);
 }
 
@@ -1122,7 +1122,7 @@ void Gpu_StoreImage(s32 x, s32 y, s32 width, s32 height, u16 *pixels) {
 void Gpu_MoveImage(s32 from_x, s32 from_y, s32 width, s32 height, s32 x, s32 y) {
     VramWrites_Note(x, y, width, height);
     Widescreen_NoteMove(from_x, from_y, width, height, x, y);
-    Interpolation_NoteTransfer(x, y, width, height);
+    Interpolation_NoteTransfer(TRANSFER_MOVE, x, y, width, height);
     gRenderer->move_image(from_x, from_y, width, height, x, y, gDraw.set_mask, gDraw.check_mask);
 }
 

@@ -335,4 +335,9 @@ const Renderer gSoftwareRenderer = {
     NULL,
     NULL,
     NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
 };
