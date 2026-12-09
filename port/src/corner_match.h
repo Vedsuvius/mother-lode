@@ -20,7 +20,9 @@
  * of the frame before is one corner's only, the nearest to where it was
  * going: an object whose pose jumps to one its neighbour of the kind held
  * doesn't take the neighbour's corners for its own. One far
- * from where that one was going is new, such as a shot just fired. One
+ * from where that one was going is new, such as a shot just fired, unless
+ * that one was new in the frame before: how it is going isn't known until
+ * it is found once, and a bullet flies further in a frame than that. One
  * that has moved further than anything does in a frame was put somewhere
  * new, and isn't found; but for one the port made the only corner of its
  * frame that is what it is, such as a corner of the lock-on reticle's

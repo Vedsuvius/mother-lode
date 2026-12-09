@@ -152,10 +152,11 @@ GpuBounds Gpu_TriangleBounds(const GpuVertex *v0, const GpuVertex *v1, const Gpu
  * How many sets of kept triangles a renderer has (start_keeping): one for
  * each frame the smooth motion keeps (interpolation.c) and one for what of
  * the frame before fills past the frame shown's edges, and how many
- * triangles a set holds.
+ * triangles a set holds: more than twice what the busiest view seen draws
+ * (see interpolation.c's OPERATIONS_MOST).
  */
 #define RENDERER_KEPT_SETS (RENDERER_PICTURE_SLOTS + 2)
-#define RENDERER_KEPT_TRIANGLES 12288
+#define RENDERER_KEPT_TRIANGLES 49152
 
 /* How many of a set's triangles a kept rectangle is (keep_rectangle). */
 #define RENDERER_RECTANGLE_TRIANGLES 2

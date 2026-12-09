@@ -25,6 +25,7 @@
 #include "menu.h"
 #include "menu_font.h"
 #include "model_detail.h"
+#include "player_input.h"
 #include "renderer.h"
 #include "settings.h"
 #include "widescreen.h"
@@ -268,9 +269,11 @@ static void Video_DrawLabels(s32 width, s32 height) {
 /*
  * An in-between picture is drawn before the window's framebuffer and state
  * are set: the renderer draws it with framebuffers and state of its own.
+ * A skipped opening's pictures aren't shown: the window is black.
  */
 static void Video_Draw(s32 width, s32 height) {
-    s32 is_shown = gShownDisplay.enabled && gShownDisplay.width != 0 && gShownDisplay.height != 0;
+    s32 is_shown = gShownDisplay.enabled && gShownDisplay.width != 0 && gShownDisplay.height != 0
+                && !PlayerInput_OpeningIsHidden();
     GpuFrame frame = gShownFrame;
 
     if (is_shown) {

@@ -17,7 +17,7 @@
 #include "settings.h"
 #include "symbols.h"
 
-/* func_800CF440, in GAME.BIN: how many frames a weapon's shots fly, by the parts the player has for it. */
+/* func_800CF440, in GAME.BIN: a weapon's range, by the parts the player has for it; for most, the frames its shots fly. */
 #define WEAPON_RANGE 0x800CF440
 
 /*
@@ -28,22 +28,62 @@
  */
 #define FRONT_ENTRY 1
 
-/* The buster's place in Object00.buttons, and the player's bone its shots start from. */
+/* The buster's and the special weapon's places in Object00.buttons, and unk13C's bit while the special weapon is in use. */
 #define BUTTON_BUSTER 9
-#define BUSTER_BONE 7
+#define BUTTON_SPECIAL_WEAPON 10
+#define SPECIAL_WEAPON_IN_USE 0x40
 
 /*
- * How a shot flies (func_800D04FC and func_800D0850, in GAME.BIN): it
- * starts a frame's flight back from the buster's bone, turned as the
- * player is, then for each frame of its range but the first moves two
- * steps of 0x400 sixteenths of a unit ahead, stopping where something
- * stops it. With either of SHORT_RANGE's bits in the player's unkB8, its
- * range is SHORT_RANGE_FRAMES.
+ * How a shot of the buster's flies (func_800D04FC and func_800D0850, in
+ * GAME.BIN): it starts a frame's flight back from the bone of the buster's
+ * hand, turned as the player is, then for each frame of its range but the
+ * first moves two steps of 0x400 sixteenths of a unit ahead, stopping
+ * where something stops it. With either of SHORT_RANGE's bits in the
+ * player's unkB8, its range is SHORT_RANGE_FRAMES.
+ *
+ * A special weapon's shots are flown by the weapon's own file, loaded
+ * with it, which the port doesn't read. The Machine Gun Arm's bullets
+ * were measured: from the bone of the other hand, 288 units a frame for a
+ * frame fewer than its range, 12 with no parts. That it tests its way in
+ * two steps a frame, as the buster does, is a guess, and so is that the
+ * other weapons' shots fly as its do; none of them has been seen.
  */
-#define SHOT_STEP (-0x400)
-#define SHOT_STEPS_PER_FRAME 2
+typedef struct {
+    s32 bone;         /* of the player's, which a shot starts from */
+    s32 step;         /* in sixteenths of a unit, along the way the player faces */
+    s32 flights_back; /* how many frames' flights behind the bone it starts */
+} Flight;
+
+#define STEPS_PER_FRAME 2
+static const Flight gBusterFlight = {7, -0x400, 1};
+static const Flight gSpecialWeaponFlight = {4, -0x900, 0};
+
 #define SHORT_RANGE 0x88
 #define SHORT_RANGE_FRAMES 2
+
+/*
+ * The special weapons that put no shot out, by Object00.unk18C: the two
+ * whose function in D_800DCD08 is theirs alone, one of which lunges the
+ * player forward (func_800CEA04). Which weapons they are is a guess: the
+ * Blade Arm and the Drill Arm. The Lifter is no special weapon in hand.
+ */
+#define WEAPON_NONE 0
+#define WEAPON_LUNGING 4
+#define WEAPON_OTHER_IN_HAND 11
+
+/*
+ * The most frames a special weapon's shot is flown. Some weapons' ranges
+ * aren't in frames, and run to the thousands: this is as far as the
+ * buster's longest range reaches, 47 flights of 128 units.
+ */
+#define SPECIAL_WEAPON_FRAMES_MOST 21
+
+/* The arm whose shots the dot shows. */
+typedef enum Arm {
+    ARM_NEITHER,
+    ARM_BUSTER,
+    ARM_SPECIAL_WEAPON
+} Arm;
 
 /* How many times the step a shot is stopped in is halved, to find where along it, to a sixteenth of it. */
 #define STOP_HALVINGS 4
@@ -123,24 +163,45 @@ static u32 gDrawPoolsAddress;
 static MoveRotated gMoveRotated;
 static Object00 *gPlayer;
 
-/* Where the dot is, in whole units in the world, and the game's frame it was there, if it was shown. */
+/* Where the dot is, in whole units in the world, the game's frame it was there, and the arm it was shown for. */
 static double gSteadied[3];
 static u16 gSteadiedFrame;
-static s32 gShown;
+static Arm gShown;
 
-/*
- * Whether Mega Man is firing: a shot of his buster out, or his buster held
- * since one was. Where he can't fire, the buster's button has him kick,
- * which puts no shot out, so a kick doesn't show the dot.
- */
-static s32 Crosshair_Firing(const Object00 *player) {
-    s32 held = (player->unk10E & player->buttons[BUTTON_BUSTER]) != 0;
-
-    return player->unk19C > 0 || (held && gShown);
+/* Whether the special weapon in the player's hands puts shots out. */
+static s32 Crosshair_SpecialWeaponShoots(const Object00 *player) {
+    return player->unk18C != WEAPON_NONE && player->unk18C != WEAPON_LUNGING
+        && player->unk18C != WEAPON_OTHER_IN_HAND;
 }
 
-/* A shot's range, in frames, as a shot of the player's gets it. */
-static s32 Crosshair_RangeFrames(Object00 *player) {
+/*
+ * The arm Mega Man is firing: his special weapon in use, if it shoots, or
+ * a shot of his buster out, or either's button held since the dot was
+ * shown for it. Where he can't fire, the buster's button has him kick,
+ * which puts no shot out, so a kick doesn't show the dot.
+ */
+static Arm Crosshair_FiringArm(const Object00 *player) {
+    s32 buster_held = (player->unk10E & player->buttons[BUTTON_BUSTER]) != 0;
+    s32 special_held = (player->unk10E & player->buttons[BUTTON_SPECIAL_WEAPON]) != 0;
+
+    if (Crosshair_SpecialWeaponShoots(player)
+        && ((player->unk13C & SPECIAL_WEAPON_IN_USE) || (special_held && gShown == ARM_SPECIAL_WEAPON))) {
+        return ARM_SPECIAL_WEAPON;
+    }
+    if (player->unk19C > 0 || (buster_held && gShown == ARM_BUSTER)) {
+        return ARM_BUSTER;
+    }
+    return ARM_NEITHER;
+}
+
+/* How many frames a shot of an arm's flies, as the game's tables have it. */
+static s32 Crosshair_RangeFrames(Object00 *player, Arm arm) {
+    s32 frames;
+
+    if (arm == ARM_SPECIAL_WEAPON) {
+        frames = ((WeaponRange)(uintptr_t)WEAPON_RANGE)(player, player->unk18C);
+        return frames < SPECIAL_WEAPON_FRAMES_MOST ? frames : SPECIAL_WEAPON_FRAMES_MOST;
+    }
     if (player->unkB8 & SHORT_RANGE) {
         return SHORT_RANGE_FRAMES;
     }
@@ -148,8 +209,7 @@ static s32 Crosshair_RangeFrames(Object00 *player) {
 }
 
 /* Narrows down where along a step from a place a shot reached something stops it. */
-static WorldPosition Crosshair_StopAlong(Object00 *player, WorldPosition reached) {
-    s32 step = SHOT_STEP;
+static WorldPosition Crosshair_StopAlong(Object00 *player, WorldPosition reached, s32 step) {
     u32 i;
 
     for (i = 0; i < STOP_HALVINGS; i++) {
@@ -163,11 +223,12 @@ static WorldPosition Crosshair_StopAlong(Object00 *player, WorldPosition reached
     return reached;
 }
 
-/* Flies a shot as the game does, from the player's buster where he aims, and returns where it stops. */
-static WorldPosition Crosshair_ShotEnd(Object00 *player) {
-    const SVECTOR *bone = &player->bone_positions[BUSTER_BONE];
+/* Flies a shot as the game does, from the player's arm where he aims, and returns where it stops. */
+static WorldPosition Crosshair_ShotEnd(Object00 *player, Arm arm) {
+    const Flight *flight = arm == ARM_BUSTER ? &gBusterFlight : &gSpecialWeaponFlight;
+    const SVECTOR *bone = &player->bone_positions[flight->bone];
     s32 to_fixed = 1 << (FIXED_FRACTION_BITS - D_1F8000B5);
-    s32 frames = Crosshair_RangeFrames(player);
+    s32 frames = Crosshair_RangeFrames(player, arm);
     WorldPosition before;
     s32 frame;
     s32 step;
@@ -175,30 +236,34 @@ static WorldPosition Crosshair_ShotEnd(Object00 *player) {
     gShotPlace.x = bone->vx * to_fixed;
     gShotPlace.y = bone->vy * to_fixed;
     gShotPlace.z = bone->vz * to_fixed;
-    gMoveRotated(&gShotPlace, &player->object.rotation, 0, 0, -SHOT_STEP * SHOT_STEPS_PER_FRAME);
+    gMoveRotated(&gShotPlace, &player->object.rotation, 0, 0,
+                 -flight->step * STEPS_PER_FRAME * flight->flights_back);
     for (frame = 1; frame < frames; frame++) {
-        for (step = 0; step < SHOT_STEPS_PER_FRAME; step++) {
+        for (step = 0; step < STEPS_PER_FRAME; step++) {
             before = gShotPlace;
-            gMoveRotated(&gShotPlace, &player->object.rotation, 0, 0, SHOT_STEP);
+            gMoveRotated(&gShotPlace, &player->object.rotation, 0, 0, flight->step);
             if (Collision_StopsShot(&before, &gShotPlace)) {
-                return Crosshair_StopAlong(player, before);
+                return Crosshair_StopAlong(player, before, flight->step);
             }
         }
     }
     return gShotPlace;
 }
 
-/* Moves the dot part of the way to where a shot stops now, or puts it there if it wasn't shown in the frame before. */
-static void Crosshair_Steady(const WorldPosition *end) {
+/*
+ * Moves the dot part of the way to where a shot of an arm's stops now, or
+ * puts it there if it wasn't shown for that arm in the frame before.
+ */
+static void Crosshair_Steady(const WorldPosition *end, Arm arm) {
     double now[3] = {end->x / FIXED_ONE, end->y / FIXED_ONE, end->z / FIXED_ONE};
-    s32 continues = gShown && gFrameCount == (u16)(gSteadiedFrame + 1);
+    s32 continues = gShown == arm && gFrameCount == (u16)(gSteadiedFrame + 1);
     u32 i;
 
     for (i = 0; i < 3; i++) {
         gSteadied[i] = continues ? gSteadied[i] + (now[i] - gSteadied[i]) * STEADYING : now[i];
     }
     gSteadiedFrame = gFrameCount;
-    gShown = TRUE;
+    gShown = arm;
 }
 
 /* The dot's middle is known by DOT_IDENTITY, the only point of its frame that is. */
@@ -303,14 +368,17 @@ static void Crosshair_Draw(u32 *entry) {
 static void Crosshair_DrawPools(void) {
     u32 *front = gOrderingTable + FRONT_ENTRY;
     WorldPosition end;
+    Arm arm;
 
     Bridge_CallReplaced(gDrawPoolsAddress);
-    if (!gSettings.crosshair || !Collision_InGame() || !Crosshair_Firing(gPlayer) || Effects_ReticleShown()) {
-        gShown = FALSE;
+    arm = gSettings.crosshair && Collision_InGame() && !Effects_ReticleShown() ? Crosshair_FiringArm(gPlayer)
+                                                                               : ARM_NEITHER;
+    if (arm == ARM_NEITHER) {
+        gShown = ARM_NEITHER;
         return;
     }
-    end = Crosshair_ShotEnd(gPlayer);
-    Crosshair_Steady(&end);
+    end = Crosshair_ShotEnd(gPlayer, arm);
+    Crosshair_Steady(&end, arm);
     Crosshair_Draw(front);
 }
 

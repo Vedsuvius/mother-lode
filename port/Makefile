@@ -20,7 +20,7 @@ PYTHON := python3
 # the folder the player's files are kept in.
 TITLE   := Mother Lode
 NAME    := motherlode
-VERSION := 0.2.1
+VERSION := 0.2.2
 
 # A development build also has the software renderer, and F2 to switch to
 # it, to compare the two, and its window's title says how the GPU is

@@ -9,6 +9,16 @@
  */
 void PlayerInput_Init(void);
 
+/* Whether the title's demo is playing: the game gives Mega Man a recording's controls, not the player's. */
+s32 PlayerInput_DemoIsPlaying(void);
+
+/*
+ * Whether the opening after the boot logos is running hidden: skipped by
+ * the Skip opening setting, it isn't shown or heard until the game leaves
+ * it for the title.
+ */
+s32 PlayerInput_OpeningIsHidden(void);
+
 /* The PS1 buttons the button layout chosen in the game's options gives one of its actions (controls.c). */
 u16 PlayerInput_ActionButtons(u32 action);
 

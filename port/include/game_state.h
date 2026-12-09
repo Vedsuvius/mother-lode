@@ -22,7 +22,9 @@ typedef struct {
     s32 unk4;
     union { s32 word; s16 halves[2]; } unk8;
     u8 unkC;
-    u8 unkD[0xF];
+    u8 unkD;
+    u8 unkE; /* how the overlay was entered: 2 in GAME.BIN for the title's demo, 3 for the game itself */
+    u8 unkF[0xD];
     s16 unk1C;
     s16 unk1E;
     u8 unk20[0x2A];

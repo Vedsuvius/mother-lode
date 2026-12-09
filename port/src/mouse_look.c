@@ -17,7 +17,8 @@
  * The stick turns the player with the game's own code, its turn sped up
  * by the settings' stick_turn_speed: the game's own turn is slow, at most
  * once round in about two seconds standing and four running, and much
- * slower with the stick part of the way.
+ * slower with the stick part of the way. The title's demo turns him at the
+ * game's own speed, as its recording was made.
  */
 #include "mouse_look.h"
 
@@ -31,6 +32,7 @@
 #include "memory.h"
 #include "native.h"
 #include "object.h"
+#include "player_input.h"
 #include "settings.h"
 #include "symbols.h"
 
@@ -179,7 +181,7 @@ static s32 MouseLook_RunStickFunction(u32 address, Object00 *player, u32 stick, 
         way = Bridge_CallReplaced(address);
         player->unk118[stick] = held;
     } else {
-        gTurnMode = axis == &gTurn ? TURN_BY_STICK_FASTER : TURN_AS_THE_GAME_HAS_IT;
+        gTurnMode = axis == &gTurn && !PlayerInput_DemoIsPlaying() ? TURN_BY_STICK_FASTER : TURN_AS_THE_GAME_HAS_IT;
         way = Bridge_CallReplaced(address);
     }
     gTurnMode = TURN_AS_THE_GAME_HAS_IT;

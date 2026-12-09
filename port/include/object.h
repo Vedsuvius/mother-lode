@@ -66,8 +66,10 @@ typedef struct {
     u8 unk110[0x8];
     s8 unk118[4];
     u16 buttons[16];
-    u8 unk13C[0x51];
-    s8 unk18D;
+    u16 unk13C; /* with 0x40 the special weapon is in use, and with 0x80 the buster (func_800CBE04) */
+    u8 unk13E[0x4E];
+    s8 unk18C; /* the special weapon in his hands, or 0 with none, as with the Lifter */
+    s8 unk18D; /* the buster he has, by which the game's tables are read */
     u8 unk18E[0xE];
     s16 unk19C; /* how many of the buster's shots are out */
     u8 unk19E[0x5];

@@ -17,10 +17,12 @@
 #include "symbols.h"
 
 /*
- * The most a frame keeps: the busiest area seen, stage 09, draws about
- * 6,500 triangles and rectangles a frame with the ground drawn wider.
+ * The most a frame keeps, as many triangles as the renderer keeps of one:
+ * a frame with more is shown as the game drew it, with no pictures between
+ * it and the next. At the maximum draw distance, Calbania's plains draw
+ * about 22,000 triangles and rectangles a frame.
  */
-#define OPERATIONS_MOST 12288
+#define OPERATIONS_MOST RENDERER_KEPT_TRIANGLES
 /*
  * The longest a frame can have been shown, in seconds, for the next to be
  * drawn part of the way from it: the game's frames last 1 to 3 vblanks, and

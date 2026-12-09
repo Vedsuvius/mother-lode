@@ -12,7 +12,11 @@
  * skips too, as Escape does on a PC: while the game checks for the skip,
  * select pressed counts as start pressed. Nothing else sees it so. With
  * Skip opening set, the opening that follows the boot logos sees start
- * pressed until it skips; the one New Game plays doesn't.
+ * pressed until it skips; the one New Game plays doesn't. That opening
+ * still has to start: GAME.BIN, run for it, sets up what the game goes on
+ * using once a save is loaded, and going from the logos to the title
+ * without it crashes there. So it runs unseen and unheard, from the logos
+ * until the game leaves it for the title (video.c, audio.c).
  *
  * Jumping with a strafe held hops Mega Man sideways, the game's dodge, as
  * does jumping with its right stick pushed across. The game makes a
@@ -25,6 +29,12 @@
  * The game's View option starts at Normal, not Reverse as on the PS1, so
  * that moving the mouse or the stick up looks up, as PC games have it. A
  * save keeps the options it was made with.
+ *
+ * The title's demo plays a recording: each frame the game's func_800B0634
+ * writes the recorded buttons and sticks over gPad1, after the controllers
+ * are read, until start, cross or triangle is held there. While it plays,
+ * Mega Man's code is left to copy gPad1 as it is, and nothing of the port's
+ * changes how he takes it, so that the recording plays as it was made.
  */
 #include "player_input.h"
 
@@ -99,14 +109,20 @@ static const OverlayCode gStartOtherSideHopCode = {7, 0xEF2B1723};
 #define CONTROLS_SCRIPTED 0x40
 #define SCRIPT_TAKES_CONTROLS 0x40
 
-/* GameMode_Logos's game mode, which shows the boot logos and then starts the opening. */
+/* What the game settings' unkE is in GAME.BIN entered for the title's demo (the game's mode 3, func_80013040). */
+#define ENTERED_FOR_DEMO 2
+
+/* The game's modes of GameMode_Logos, which shows the boot logos, and of the opening it goes to (func_80013128). */
 #define GAME_MODE_LOGOS 1
+#define GAME_MODE_OPENING 4
 
 static u32 gBootAddress;
 static u32 gLogosAddress;
 static const GameState *gGameState;
 /* The opening after the boot logos is to be skipped, and hasn't been yet. */
 static s32 gSkippingOpening;
+/* The opening after the boot logos is skipped, and the game hasn't left it yet. */
+static s32 gOpeningIsHidden;
 static u32 gReadControllersAddress;
 static Unk8009C7F8 *gGameSettings;
 static Pad *gMenusPad;
@@ -125,19 +141,32 @@ static void PlayerInput_Logos(void) {
     Bridge_CallReplaced(gLogosAddress);
     if (gGameState->mode != GAME_MODE_LOGOS) {
         gSkippingOpening = gSettings.skip_opening;
+        gOpeningIsHidden = gSettings.skip_opening;
     }
+}
+
+s32 PlayerInput_OpeningIsHidden(void) {
+    return gOpeningIsHidden;
 }
 
 /*
  * As Pad_ReadAll: the mouse's moves until now are this frame's, a tap of
  * Interact ends once read, and the game's pictures of its buttons show
- * what the controls are bound to now.
+ * what the controls are bound to now. A skipped opening is hidden until
+ * the game is in another mode.
  */
 static void PlayerInput_ReadControllers(void) {
+    if (gGameState->mode != GAME_MODE_OPENING) {
+        gOpeningIsHidden = FALSE;
+    }
     MouseLook_StartFrame();
     ButtonPictures_Update();
     Bridge_CallReplaced(gReadControllersAddress);
     Input_GameReadControllers();
+}
+
+s32 PlayerInput_DemoIsPlaying(void) {
+    return gGameSettings->unkE == ENTERED_FOR_DEMO;
 }
 
 /* Whether func_800C3CB4 gives Mega Man the controller's stick, rather than none. */
@@ -151,11 +180,17 @@ static s32 PlayerInput_StickIsGiven(void) {
  * Man is being steered. A press of the Interact button only for Skate
  * isn't one for what is in front of him. Without the stick, he has no
  * mouse either: a script walking him through a door goes on calling the
- * functions that turn him by the stick.
+ * functions that turn him by the stick. A demo's recording is in gPad1
+ * already, and has no mouse.
  */
 static void PlayerInput_CopyPlayerControls(void) {
     Pad menus = *gMenusPad;
 
+    if (PlayerInput_DemoIsPlaying()) {
+        MouseLook_DropFrame();
+        Bridge_CallReplaced(COPY_PLAYER_CONTROLS);
+        return;
+    }
     Input_NoteSteering();
     if (!PlayerInput_StickIsGiven()) {
         MouseLook_DropFrame();
@@ -191,7 +226,8 @@ static u32 PlayerInput_CheckCutsceneSkip(void) {
  * jumps doesn't hop him. With jump_and_move_dodge off, a strafe is taken as
  * held only when its own control holds it, not when the game makes it of
  * the left stick pushed across (Pad_Read). A Dodge control's press,
- * however short, leaves its strafe held for the next look.
+ * however short, leaves its strafe held for the next look. A demo's
+ * recording hops as the game has it.
  */
 static u32 PlayerInput_StartSideHop(Object00 *player) {
     u32 address = Native_CalledAddress();
@@ -200,6 +236,9 @@ static u32 PlayerInput_StartSideHop(Object00 *player) {
     Control dodge = Input_TakeDodge();
     u32 hops;
 
+    if (PlayerInput_DemoIsPlaying()) {
+        return Bridge_CallReplaced(address);
+    }
     if (Input_MousePushesRightStick()) {
         player->unk118[RIGHT_STICK_ACROSS] = 0;
     }
@@ -243,9 +282,12 @@ s32 PlayerInput_IsSkating(void) {
     return state[0] == PLAYER_ON_FEET && (state[1] == PLAYER_SKATING || state[1] == PLAYER_SKATING_IN_AIR);
 }
 
-/* As func_800B893C, except that the button held only for Skate doesn't count as interacting. */
+/* As func_800B893C, except that the button held only for Skate doesn't count as interacting, outside a demo. */
 static u32 PlayerInput_CheckInteractHeld(void) {
-    return Input_InteractButtonIsSkates() ? FALSE : Bridge_CallReplaced(CHECK_INTERACT_HELD);
+    if (Input_InteractButtonIsSkates() && !PlayerInput_DemoIsPlaying()) {
+        return FALSE;
+    }
+    return Bridge_CallReplaced(CHECK_INTERACT_HELD);
 }
 
 void PlayerInput_Init(void) {

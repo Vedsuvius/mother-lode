@@ -63,10 +63,10 @@ typedef enum DropsLast {
  * or further, which the game never does (see draw_distance.h).
  */
 typedef enum DrawDistance {
-    DRAW_DISTANCE_GAME,
-    DRAW_DISTANCE_EXTENDED,
+    DRAW_DISTANCE_ORIGINAL,
     DRAW_DISTANCE_FAR,
-    DRAW_DISTANCE_FARTHEST,
+    DRAW_DISTANCE_VERY_FAR,
+    DRAW_DISTANCE_MAXIMUM,
     DRAW_DISTANCE_COUNT
 } DrawDistance;
 

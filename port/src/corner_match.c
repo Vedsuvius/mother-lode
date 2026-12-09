@@ -35,7 +35,9 @@
  * still have come from there. A guess: what moves goes on much as it was
  * going, a shot within a few units of it, and drops burst out together from
  * one place a few units a frame; a shot just fired is some 900 from where
- * the one before it was going.
+ * the one before it was going. It doesn't hold for one that was new in the
+ * frame before, as how that is going isn't known yet: a bullet of the
+ * Machine Gun Arm's flies 288 in a frame from where it was fired.
  */
 #define NEW_DISTANCE 256.0f
 #define PERCENT 100
@@ -44,7 +46,8 @@ typedef struct Corner {
     u32 source_address;
     s16 source[3];
     CornerPlace place;
-    float step[3]; /* how far it moved in the world since the frame before, if it was found there */
+    s32 followed;  /* it was found in the frame before */
+    float step[3]; /* how far it moved in the world since then, if it was */
 } Corner;
 
 typedef struct CornerTable {
@@ -103,6 +106,7 @@ static Corner *CornerMatch_Add(const PreciseVertex *corner, u32 *slot) {
     memcpy(kept->source, corner->source, sizeof(kept->source));
     memcpy(kept->place.world, corner->world, sizeof(kept->place.world));
     memcpy(kept->place.view, corner->view, sizeof(kept->place.view));
+    kept->followed = FALSE;
     memset(kept->step, 0, sizeof(kept->step));
     *slot = gThisFrame->kept;
     return kept;
@@ -148,16 +152,17 @@ static void CornerMatch_Going(const Corner *before, float going[3]) {
 }
 
 /*
- * Whether `corner` is new, though a corner of the frame before is the
- * nearest it to where that was going, at `distance` squared: further than
+ * Whether `corner` is new, though `before` is the nearest corner of the
+ * frame before to where that was going, at `distance` squared: further than
  * NEW_DISTANCE, nothing goes on from where it was going, such as a shot
  * just fired, or its flash, near where the shot before it died. Taken as
  * that one, it flew in from there between the game's frames, the further
  * the more the camera turned. A corner the port gave what it is is found
- * however far it moved.
+ * however far it moved, and so is one that was new in the frame before,
+ * whose first step tells how it is going.
  */
-static s32 CornerMatch_IsNew(const PreciseVertex *corner, float distance) {
-    return !corner->unique && distance > NEW_DISTANCE * NEW_DISTANCE;
+static s32 CornerMatch_IsNew(const PreciseVertex *corner, const Corner *before, float distance) {
+    return !corner->unique && before->followed && distance > NEW_DISTANCE * NEW_DISTANCE;
 }
 
 /*
@@ -225,7 +230,7 @@ static const Corner *CornerMatch_Before(const PreciseVertex *corner, u32 hash) {
             nearest_distance = distance;
         }
     }
-    if (nearest != NULL && CornerMatch_IsNew(corner, nearest_distance)) {
+    if (nearest != NULL && CornerMatch_IsNew(corner, nearest, nearest_distance)) {
         return NULL;
     }
     return nearest;
@@ -258,6 +263,7 @@ const CornerPlace *CornerMatch_Drawn(const PreciseVertex *corner) {
     u32 i;
 
     if (kept != NULL && before != NULL) {
+        kept->followed = TRUE;
         for (i = 0; i < 3; i++) {
             kept->step[i] = corner->world[i] - before->place.world[i];
         }

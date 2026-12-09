@@ -232,7 +232,7 @@ static const MenuItem gGameItems[] = {
 static const char *const gDropsLastLabels[DROPS_LAST_COUNT] = {"Normal", "Twice as long", "Three times as long",
                                                                      "Until you leave"};
 
-static const char *const gDrawDistanceLabels[DRAW_DISTANCE_COUNT] = {"Game's own", "Extended", "Far", "Farthest"};
+static const char *const gDrawDistanceLabels[DRAW_DISTANCE_COUNT] = {"Original", "Far", "Very far", "Maximum"};
 
 static const MenuItem gControlsItems[] = {
     ITEM("Control scheme", "The keyboard's bindings, for playing with the mouse or without. A change puts them back as "

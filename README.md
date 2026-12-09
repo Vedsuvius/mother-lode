@@ -82,12 +82,11 @@ Windows and `~/.local/share/motherlode` on Linux.
 
 This is an early release and has not been tested in a 100% completion runthrough. Small visual glitches remain, mostly where the increased resolution or framerates take effect, in addition to some possible control related issues.
 
-- Some effects have jitter (shadows in some situations, explosion effects while in motion)
+- Some effects may still jitter at high FPS
 - Some cases where the screen squishes while opening the menu for a couple frames
 - Flickering legs on shield enemies
 - Shadows create a hole in terrain in some situations
 - Some texture warping still present in some spots
-- Skip intro still plays about a second of the intro before skipping
 - Some models may distort at high FPS
 - Cutscenes may have visual issues at high FPS, widescreen, etc. Game issues are being tackled before cutscenes.
 

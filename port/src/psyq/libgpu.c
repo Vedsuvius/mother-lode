@@ -13,6 +13,7 @@
 #include "symbols.h"
 #include "video.h"
 #include "widescreen.h"
+#include "window.h"
 
 /* ResetGraph's modes. */
 #define RESET_EVERYTHING 0
@@ -143,11 +144,19 @@ static u32 *Libgpu_NextEntry(const u32 *entry) {
     return address == TAG_END ? NULL : Memory_HostAddress(address);
 }
 
-/* Widescreen learns which of the game's layers each primitive is drawn from (see widescreen.h). */
+/*
+ * Widescreen learns which of the game's layers each primitive is drawn from
+ * (see widescreen.h). The window is polled at each entry, as it is between
+ * the game's instructions: a table of a wide view's ground takes most of a
+ * fast monitor's refresh to draw, and with what else a frame does unpolled
+ * the window's next picture came a refresh late, once every frame of the
+ * game's.
+ */
 static void Libgpu_DrawOrderingTable(u32 *entry) {
     for (; entry != NULL; entry = Libgpu_NextEntry(entry)) {
         Widescreen_ReachEntry(entry);
         Gpu_RunCommands(entry + 1, *entry >> TAG_LENGTH_SHIFT);
+        Window_Poll();
     }
 }
 

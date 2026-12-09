@@ -30,7 +30,19 @@ static const char *const gFpsCapNames[FPS_CAP_COUNT] = {"30", "60", "144", "165"
 /* crystals_last's and refills_last's values in the file. */
 static const char *const gDropsLastNames[DROPS_LAST_COUNT] = {"normal", "double", "triple", "room"};
 /* draw_distance's values in the file. */
-static const char *const gDrawDistanceNames[DRAW_DISTANCE_COUNT] = {"game", "extended", "far", "farthest"};
+static const char *const gDrawDistanceNames[DRAW_DISTANCE_COUNT] = {"original", "far", "very_far", "maximum"};
+/*
+ * The values files from before these names have, and what each is now. The
+ * old far, now very_far, can't be told from the new one, and is read as it.
+ */
+static const struct {
+    const char *name;
+    DrawDistance distance;
+} gOldDrawDistanceNames[] = {
+    {"game", DRAW_DISTANCE_ORIGINAL},
+    {"extended", DRAW_DISTANCE_FAR},
+    {"farthest", DRAW_DISTANCE_MAXIMUM},
+};
 /* A binding's setting is named by its column's prefix and its control's name, such as "key_jump". */
 static const char *const gColumnPrefixes[COLUMN_COUNT] = {"key_", "alternate_key_", "controller_"};
 static const char *gPath;
@@ -68,7 +80,7 @@ static void Settings_SetDefaults(void) {
     gSettings.bilinear_filtering = FALSE;
     gSettings.widescreen = FALSE;
     gSettings.full_detail_models = TRUE;
-    gSettings.draw_distance = DRAW_DISTANCE_EXTENDED;
+    gSettings.draw_distance = DRAW_DISTANCE_FAR;
     gSettings.fog = TRUE;
     gSettings.haze = TRUE;
     gSettings.drop_shadows = FALSE;
@@ -147,8 +159,16 @@ static s32 Settings_ParseDropsLast(const char *value, DropsLast *last) {
 }
 
 static s32 Settings_ParseDrawDistance(const char *value, DrawDistance *distance) {
+    u32 old;
+
     for (*distance = 0; *distance < DRAW_DISTANCE_COUNT; (*distance)++) {
         if (strcmp(value, gDrawDistanceNames[*distance]) == 0) {
+            return TRUE;
+        }
+    }
+    for (old = 0; old < sizeof(gOldDrawDistanceNames) / sizeof(gOldDrawDistanceNames[0]); old++) {
+        if (strcmp(value, gOldDrawDistanceNames[old].name) == 0) {
+            *distance = gOldDrawDistanceNames[old].distance;
             return TRUE;
         }
     }
@@ -165,7 +185,7 @@ static s32 Settings_ParseYesNo(const char *value, s32 *yes) {
 
 /*
  * extended_draw_distance, which files from before draw_distance have in its
- * place: yes for extended, no for game. Saving writes draw_distance instead.
+ * place: yes for far, no for original. Saving writes draw_distance instead.
  */
 static s32 Settings_ParseExtendedDrawDistance(const char *value, DrawDistance *distance) {
     s32 extended;
@@ -173,7 +193,7 @@ static s32 Settings_ParseExtendedDrawDistance(const char *value, DrawDistance *d
     if (!Settings_ParseYesNo(value, &extended)) {
         return FALSE;
     }
-    *distance = extended ? DRAW_DISTANCE_EXTENDED : DRAW_DISTANCE_GAME;
+    *distance = extended ? DRAW_DISTANCE_FAR : DRAW_DISTANCE_ORIGINAL;
     return TRUE;
 }
 
@@ -433,11 +453,11 @@ void Settings_Save(void) {
     fputs("# Whether to draw every character, object and piece of the ground at its finest model, however far\n", file);
     fputs("# away, rather than at the coarser ones the game swaps in with distance, yes or no.\n", file);
     fprintf(file, "full_detail_models = %s\n\n", gSettings.full_detail_models ? "yes" : "no");
-    fputs("# How far off to draw the world, short of where the ruins' fog hides everything: game, as far as each\n",
+    fputs("# How far off to draw the world, short of where the ruins' fog hides everything: original, as far as\n",
           file);
-    fputs("# area says; extended, as far as the game draws anywhere; far, twice that; or farthest, as far as the\n",
+    fputs("# each area says; far, as far as the game draws anywhere; very_far, twice that; or maximum, as far as\n",
           file);
-    fputs("# PS1's depth reaches, the whole of most areas.\n", file);
+    fputs("# the PS1's depth reaches, the whole of most areas.\n", file);
     fprintf(file, "draw_distance = %s\n\n", gDrawDistanceNames[gSettings.draw_distance]);
     fputs("# Whether the ruins fade into darkness with distance, as the game has them, yes or no. Without, each\n",
           file);

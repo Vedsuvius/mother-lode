@@ -11,6 +11,7 @@
 #include "packet_areas.h"
 #include "scratchpad.h"
 #include "settings.h"
+#include "shadows.h"
 #include "symbols.h"
 
 /* func_800390C0, which points D_1F80006C at the start of the list of pickups to draw, at the field's start. */
@@ -98,10 +99,6 @@ SDL_COMPILE_TIME_ASSERT(pickup_size, sizeof(Pickup) == OBJECT60_SIZE);
 /* func_800B13B4, in GAME.BIN: a guess, how high the ground is under an object. */
 #define GROUND_HEIGHT 0x800B13B4
 typedef s32 (*GroundHeight)(const Pickup *pickup);
-
-/* D_80087DB0, the frame's list of shadows (scratchpad.h), with room for 64. */
-#define SHADOW_ENTRIES 0x80087DB0
-#define SHADOW_ENTRIES_MOST 64
 
 /*
  * A drop's shadow's size, and the number func_8003B264 is given with it,
@@ -267,6 +264,7 @@ static void Pickups_AddShadow(const Pickup *pickup) {
     entry->z = FIXED_WHOLE(pickup->object.position.z);
     entry->unkA = (pickup->object.rotation.vy & ANGLE_MASK) | (DROP_SHADOW_SCALE >> SHADOW_SCALE_SHIFT)
                                                                    << SHADOW_SCALE_BITS;
+    Shadows_NoteCaster(pickup);
     D_1F800070 = entry + 1;
 }
 

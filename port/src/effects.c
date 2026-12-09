@@ -9,6 +9,7 @@
 #include "gte.h"
 #include "memory.h"
 #include "native.h"
+#include "point_tracks.h"
 #include "precision.h"
 #include "primitive.h"
 #include "scratchpad.h"
@@ -27,6 +28,12 @@
  */
 #define DRAW_RETICLE 0x8003BC68
 #define RETICLE_TRIANGLES 4
+
+/* One of the reticle's triangles, as the game builds it: the draw mode for its blend, then a shaded quad. */
+typedef struct {
+    u32 mode[TEXTURE_PAGE_WORDS];
+    ShadedQuad quad;
+} ReticleTriangle;
 
 /* Where each display buffer's packets are built, the effects' entries first. */
 #define PACKET_BUFFERS 0x801F2800
@@ -157,6 +164,7 @@ typedef struct {
     s8 squash;
     s32 has_middle; /* the GTE projected its middle */
     PreciseVertex middle;
+    u32 track_place; /* its middle's place among the frame's tracked points, if it has one in the world */
 } ListedEntry;
 
 /* This frame's glows and the frame before's, by the lowest bit of the frame's count. */
@@ -248,7 +256,9 @@ static void Effects_IdentifyRingPoint(PreciseVertex *vertex, const RingEntry *ri
  * The GTE projected a point of the entry being drawn. The game works an
  * effect's points out afresh each frame, so each is found in the frame
  * before (corner_match.h) by what it is instead: its kind, its look and
- * which point of it it is.
+ * which point of it it is. A sprite's or a glow's middle is one of many of
+ * its look, told apart once the frame's are all known
+ * (Effects_TrackMiddles).
  */
 static void Effects_WatchProjection(PreciseVertex *vertex) {
     ListedEntry *listed = gProjecting;
@@ -600,6 +610,36 @@ static void Effects_FollowGlow(const ListedEntry *listed) {
                             quad_count);
 }
 
+/* What a middle looks like, which the one it is found as in the frame before shares: its kind and its look. */
+static u32 Effects_MiddleLook(const PreciseVertex *middle) {
+    return (u32)(u16)middle->source[0] << 16 | (u16)middle->source[1];
+}
+
+/*
+ * Tells the frame's middles of a look apart: each is a point of the list
+ * the game drew, followed from the frame before by its place in the list's
+ * order (point_tracks.h), and known by its track's number from then on. By
+ * its look alone, a puff of a cloud that moves along with an enemy was
+ * taken for the puff nearest where it was, another one, and the cloud
+ * jittered between the game's frames.
+ */
+static void Effects_TrackMiddles(void) {
+    ListedEntry *listed;
+
+    PointTracks_StartFrame(gFrameCount);
+    for (listed = gEntries; listed < gEntries + gEntryCount; listed++) {
+        if (listed->has_middle && listed->middle.in_world) {
+            listed->track_place = PointTracks_Add(Effects_MiddleLook(&listed->middle), listed->middle.world);
+        }
+    }
+    PointTracks_Find();
+    for (listed = gEntries; listed < gEntries + gEntryCount; listed++) {
+        if (listed->has_middle && listed->middle.in_world) {
+            listed->middle.source[2] = PointTracks_Track(listed->track_place);
+        }
+    }
+}
+
 /*
  * Runs the game's func_800390E8, which turns the entries into packets,
  * watching what it projects, then keeps what frames drawn between the
@@ -612,6 +652,7 @@ static void Effects_DrawAll(void) {
     Effects_StartKeepingGlows();
     Bridge_CallReplaced(DRAW_EFFECTS);
     Gte_WatchProjections(NULL);
+    Effects_TrackMiddles();
     for (i = 0; i < gEntryCount; i++) {
         if ((gEntries[i].kind & KIND_MASK) == KIND_SPRITE) {
             Effects_FollowSprite(&gEntries[i]);
@@ -644,24 +685,24 @@ static void Effects_IdentifyReticleCorner(u32 *word, u32 triangle, u32 corner) {
 
 /*
  * Runs the game's func_8003BC68, the lock-on reticle, which adds glows to
- * the effects' entries and draws its triangles, a shaded quad each at the
- * next primitive. The triangles' corners are projected from points about
- * the reticle worked out afresh each frame, so each is given what it is,
- * to be found in the frame before (corner_match.h).
+ * the effects' entries and draws its triangles at the next primitive. The
+ * triangles' corners are projected from points about the reticle worked
+ * out afresh each frame, so each is given what it is, to be found in the
+ * frame before (corner_match.h).
  */
 static void Effects_DrawReticle(void) {
-    ShadedQuad *triangles = gNextPrimitive;
+    ReticleTriangle *triangles = gNextPrimitive;
     u32 triangle;
     u32 corner;
 
     Bridge_CallReplaced(DRAW_RETICLE);
-    gReticleShown = (ShadedQuad *)gNextPrimitive == triangles + RETICLE_TRIANGLES;
+    gReticleShown = (ReticleTriangle *)gNextPrimitive == triangles + RETICLE_TRIANGLES;
     if (!gReticleShown) {
         return;
     }
     for (triangle = 0; triangle < RETICLE_TRIANGLES; triangle++) {
         for (corner = 0; corner < 4; corner++) {
-            Effects_IdentifyReticleCorner(&triangles[triangle].corners[corner].point, triangle, corner);
+            Effects_IdentifyReticleCorner(&triangles[triangle].quad.corners[corner].point, triangle, corner);
         }
     }
 }

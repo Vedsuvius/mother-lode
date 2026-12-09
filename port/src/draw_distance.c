@@ -146,7 +146,7 @@ void DrawDistance_Set(DrawDistance distance, s32 fog, s32 haze) {
     u16 least;
 
     if (!fog || !haze) {
-        distance = MAX(distance, DRAW_DISTANCE_EXTENDED);
+        distance = MAX(distance, DRAW_DISTANCE_FAR);
     }
     least = gLeast[distance];
     if (fog) {

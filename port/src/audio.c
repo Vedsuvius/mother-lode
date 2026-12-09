@@ -1,7 +1,10 @@
 #include "audio.h"
 
+#include <string.h>
+
 #include "audio_output.h"
 #include "game_clock.h"
+#include "player_input.h"
 #include "spu.h"
 
 /* The mix waiting to be played: enough for about a fifth of a second. */
@@ -41,6 +44,10 @@ void Audio_CatchUp(void) {
     }
     frames = frames_due - gFramesMixed;
     Spu_Mix(&gPending[gPendingFrames * CHANNELS], frames);
+    /* A skipped opening is mixed as ever, so that the SPU goes on as the game expects, and not heard. */
+    if (PlayerInput_OpeningIsHidden()) {
+        memset(&gPending[gPendingFrames * CHANNELS], 0, frames * CHANNELS * sizeof(gPending[0]));
+    }
     gPendingFrames += frames;
     gFramesMixed = frames_due;
 }
