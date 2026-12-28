@@ -61,6 +61,7 @@ Fade_SwirlFrame = 0x800145DC;
 Fade_RingOutFrame = 0x80014A40;
 Fade_RingInFrame = 0x80014E08;
 Fade_BandsFrame = 0x800151B8;
+Fade_WipeFrame = 0x80015600;
 gCamera = 0x8007D020;
 Camera_Orbit = 0x80015B68;
 Camera_LookAt = 0x80015E6C;

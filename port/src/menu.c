@@ -197,6 +197,14 @@ static const MenuItem gGraphicsItems[] = {
                 "Gives the crystals and refills enemies leave a round shadow, as Mega Man and the enemies have. The "
                 "game has none under them.",
                 &gSettings.drop_shadows),
+    YES_NO_ITEM("Hidden shadows",
+                "A shadow is hidden by a wall or block in front of it and by the feet standing on it, rather than "
+                "drawn over them whenever the game's order has it later. Needs precise geometry.",
+                &gSettings.hidden_shadows),
+    YES_NO_ITEM("Silhouette behind terrain",
+                "The ground between Mega Man and the camera stays solid, and what it hides of him shows over it as "
+                "a tinted shape, rather than whole pieces of it turning see-through. Needs precise geometry.",
+                &gSettings.terrain_silhouette),
 };
 
 static const MenuItem gGameItems[] = {

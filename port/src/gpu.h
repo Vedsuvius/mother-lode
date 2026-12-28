@@ -118,6 +118,22 @@ void Gpu_SetSupersampling(s32 supersampling);
  */
 void Gpu_SetBilinearFiltering(s32 bilinear_filtering);
 
+/*
+ * Hides shadows behind what is clearly in front of them from now on, or
+ * draws them over whatever is there in the game's order, as far as the
+ * renderer can: the software one has no depth. A trial for the owner to
+ * judge (docs/glitch-log.md, "Mega Man's feet and shadow show through a
+ * block in front of him").
+ */
+void Gpu_SetShadowsHidden(s32 shadows_hidden);
+
+/*
+ * Draws what of Mega Man the ground hides over it, as a tinted shape of
+ * him, from now on, or not, as far as the renderer can: the software one
+ * has no depth. See silhouette.h.
+ */
+void Gpu_SetSilhouette(s32 silhouette);
+
 /* How many times the PS1's resolution the renderer drawing now draws at. */
 u32 Gpu_ResolutionScale(void);
 

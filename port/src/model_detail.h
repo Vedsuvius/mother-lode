@@ -13,9 +13,17 @@
  * rewrites the instructions that compare the limits, so that the finest mesh
  * is always picked, and those that leave out the sides of a tile the
  * camera's yaw says face away, which some views can see.
+ *
+ * The game also draws a near, large quad of a tile in smaller pieces, which
+ * shifts its texture a little as the camera moves. The port can have every
+ * quad drawn whole, which suits textures drawn in perspective.
  */
 
-/* Has the game draw every model at its finest mesh and every tile's sides, or leave detail out as it did. */
-void ModelDetail_SetFull(s32 full);
+/*
+ * `full` has the game draw every model at its finest mesh and every tile's
+ * sides, and `whole_quads` every quad of a tile in one piece; without them
+ * it leaves detail out and cuts quads up as it did.
+ */
+void ModelDetail_Set(s32 full, s32 whole_quads);
 
 #endif /* MODEL_DETAIL_H */

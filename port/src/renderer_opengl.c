@@ -138,6 +138,38 @@
 #define ON_SURFACE_PULL (1.0f / 256)
 
 /*
+ * With shadows hidden by depth (OpenGl_DrawHiddenOnSurfaceBatch), how much
+ * farther from the camera than what is there, as a part of its distance,
+ * what lies on a surface may be and still be drawn. Over the ground, more
+ * than a flat shadow sinks under a slope or a bump, and less than the floor
+ * is behind the top of a block that stands on it. Over a thing, little
+ * enough that a foot on the shadow hides it, and enough for the shadow of
+ * another thing to lie over one already drawn. Guesses, not yet judged by
+ * the owner.
+ */
+#define OVER_GROUND_SLACK (1.0f / 16)
+#define OVER_THING_SLACK (1.0f / 128)
+/* The bit of a pixel's stencil value that only a pixel marked has: marking inverts the value. */
+#define STENCIL_MARKED_BIT 0x80
+
+/*
+ * The silhouette (see OpenGl_DrawSilhouette): its colour, how much of a pixel
+ * it makes, and how much farther from the camera than the ground there, as
+ * a part of his distance, Mega Man is before it is drawn, so that a foot
+ * sunk a little into a slope doesn't show as one. Guesses, not yet judged
+ * by the owner.
+ */
+#define SILHOUETTE_COLOR vec3(0.45, 0.7, 1.0)
+#define SILHOUETTE_SHARE 0.5
+#define SILHOUETTE_SLACK (1.0f / 64)
+/*
+ * The most vertices a frame draws itself that have a part drawn once the
+ * world is (see LaterRun), and the most runs of them and of kept triangles.
+ */
+#define LATER_VERTICES_MOST 8192
+#define LATER_RUNS_MOST 256
+
+/*
  * How much farther than the nearest of the ground at a pixel, as a part of
  * its distance, a piece of the ground can be and still be drawn there in
  * the game's order (see OpenGl_DrawGroundBatch). It has to cover pieces
@@ -306,6 +338,8 @@ typedef enum Placement {
     PLACED_GROUND,
     PLACED_THING,
     PLACED_ON_SURFACE,
+    /* A thing that is Mega Man's, while what the ground hides of him is drawn as a silhouette (see OpenGl_DrawSilhouette). */
+    PLACED_PLAYER,
 } Placement;
 
 /*
@@ -587,6 +621,8 @@ static const char gFragmentShader[] =
     GLSL_DEFINE(VERTEX_EXPANDED)
     GLSL_DEFINE(VERTEX_FILTERED)
     GLSL_DEFINE(VERTEX_RECTANGLE)
+    GLSL_DEFINE(SILHOUETTE_COLOR)
+    GLSL_DEFINE(SILHOUETTE_SHARE)
     GLSL_DEFINE(TEXELS_OPAQUE)
     GLSL_DEFINE(TEXELS_SEMI_TRANSPARENT)
     GLSL_DEFINE(BLEND_NONE)
@@ -603,6 +639,8 @@ static const char gFragmentShader[] =
     "uniform ivec2 target_origin;\n"
     /* The world's primitives taking the pixels they cover for it (see OpenGl_TakeFlatPixels). */
     "uniform bool taking_pixels;\n"
+    /* What the ground hides of Mega Man drawn over it, as his shape alone (see OpenGl_DrawSilhouette). */
+    "uniform bool silhouette;\n"
     /*
      * How much nearer the camera the depth is put, as a part of the
      * distance (see OpenGl_DrawOnSurfaceBatch and OpenGl_DrawGroundBatch).
@@ -777,6 +815,10 @@ static const char gFragmentShader[] =
      */
     "    pixel = vec4(clamp(drawn, 0.0, 1.0) * front_share, float(mask_bit));\n"
     "    behind_kept = vec4(behind_share);\n"
+    "    if (silhouette) {\n"
+    "        pixel = vec4(SILHOUETTE_COLOR * SILHOUETTE_SHARE, 0.0);\n"
+    "        behind_kept = vec4(1.0 - SILHOUETTE_SHARE);\n"
+    "    }\n"
     /* In perspective, gl_FragCoord.w is 1 over the distance from the camera. */
     "    float from_camera = (1.0 - pull) / gl_FragCoord.w;\n"
     "    gl_FragDepth = clamp(log2(from_camera) / float(DEPTH_BITS), 0.0, 1.0);\n"
@@ -821,6 +863,8 @@ static s32 gSupersampling;
 static s32 gTrueColor;
 static s32 gPreciseGeometry;
 static s32 gBilinearFiltering;
+static s32 gShadowsHidden;
+static s32 gSilhouette;
 static GlFramebuffer gVram; /* video memory, drawn into */
 /* The copy of video memory textured primitives read, transfers to RAM come from, and the window shows. */
 static GlFramebuffer gCopy;
@@ -833,6 +877,7 @@ static GLint gMultisampledLocation;
 static GLint gTargetOriginLocation;
 static GLint gTargetSizeLocation;
 static GLint gTakingPixelsLocation;
+static GLint gSilhouetteLocation;
 static GLint gPullLocation;
 static GLint gFractionLocation;
 static GLint gCameraNowLocation;
@@ -886,6 +931,25 @@ typedef struct Target {
 } Target;
 
 static Target gTarget;
+
+/*
+ * A run of triangles to draw once the world is drawn (OpenGl_FinishWorld):
+ * Mega Man's, again, as his silhouette, or a shadow's, which waits until
+ * then. `count` vertices from `first`, of a kept set as drawn at a moment,
+ * or of gLaterVertices, as a batch in `state`.
+ */
+typedef struct LaterRun {
+    const KeptSet *set; /* NULL for gLaterVertices' */
+    KeptMoment moment;
+    u32 first;
+    u32 count;
+    BatchState state;
+} LaterRun;
+
+static OpenGlVertex gLaterVertices[LATER_VERTICES_MOST];
+static u32 gLaterVertexCount;
+static LaterRun gLaterRuns[LATER_RUNS_MOST];
+static u32 gLaterRunCount;
 
 /* A rectangle of video memory kept as it was, at the scale then. */
 typedef struct KeptRectangle {
@@ -1123,6 +1187,51 @@ static void OpenGl_DrawOnSurfaceBatch(GLint first, GLsizei count) {
     OpenGl_EndWorldBatch();
 }
 
+/*
+ * Marks the pixels the batch covers where `drawn_last` drew last and the
+ * batch is no more than `slack` behind what is there.
+ */
+static void OpenGl_MarkNotBehind(GLint first, GLsizei count, GLint drawn_last, float slack) {
+    gGl.Uniform1f(gPullLocation, slack);
+    gGl.StencilFunc(GL_EQUAL, drawn_last, STENCIL_MASK);
+    gGl.DrawArrays(GL_TRIANGLES, first, count);
+}
+
+/*
+ * As OpenGl_DrawOnSurfaceBatch, but hidden by what is clearly in front, and
+ * drawn once the world is (OpenGl_FinishWorld). In the game's order alone, a
+ * shadow on the floor behind a block was drawn over the block's top when
+ * the order had it later, and over the foot that stood on it; and one the
+ * order had before its own floor was drawn on what showed there then, as
+ * the deck below a grating, and kept the floor from being drawn over it.
+ * The batch is drawn only where it is no more than a slack behind what the
+ * world drew there: a wide one over the ground, which a flat shadow sinks
+ * into, and a narrow one over a thing. It leaves the depth and what drew
+ * each pixel last as they were, for Mega Man's silhouette after it.
+ */
+static void OpenGl_DrawHiddenOnSurfaceBatch(GLint first, GLsizei count) {
+    gGl.Enable(GL_DEPTH_TEST);
+    gGl.DepthFunc(GL_LEQUAL);
+    gGl.DepthMask(GL_FALSE);
+    gGl.ColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    gGl.StencilOp(GL_KEEP, GL_KEEP, GL_INVERT);
+    OpenGl_MarkNotBehind(first, count, STENCIL_GROUND, OVER_GROUND_SLACK);
+    OpenGl_MarkNotBehind(first, count, STENCIL_THING, OVER_THING_SLACK);
+    gGl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gGl.DepthFunc(GL_ALWAYS);
+    gGl.Uniform1f(gPullLocation, 0.0f);
+    /* Where marked, which no value given is; inverting the pixel again unmarks it. */
+    gGl.StencilFunc(GL_NOTEQUAL, STENCIL_FLAT, STENCIL_MARKED_BIT);
+    gGl.DrawArrays(GL_TRIANGLES, first, count);
+    gGl.DepthFunc(GL_LEQUAL);
+    OpenGl_EndWorldBatch();
+}
+
+/* Whether a batch in `state` has a part drawn once the world is (see LaterRun). */
+static s32 OpenGl_HasLaterPart(const BatchState *state) {
+    return state->placement == PLACED_PLAYER || (state->placement == PLACED_ON_SURFACE && gShadowsHidden);
+}
+
 /* Draws `count` vertices from `first` of the vertex array bound, as a batch in `state`, into the target. */
 static void OpenGl_DrawBatch(const BatchState *state, GLint first, GLsizei count) {
     gGl.BindFramebuffer(GL_FRAMEBUFFER, gTarget.framebuffer->framebuffer);
@@ -1140,12 +1249,46 @@ static void OpenGl_DrawBatch(const BatchState *state, GLint first, GLsizei count
         OpenGl_DrawGroundBatch(state, first, count);
         break;
     case PLACED_THING:
+    case PLACED_PLAYER:
         OpenGl_DrawThingBatch(state, first, count);
         break;
     case PLACED_ON_SURFACE:
-        OpenGl_DrawOnSurfaceBatch(first, count);
+        if (gShadowsHidden) {
+            /* Drawn once the world is; what is flat under it now, as a floor that is a picture, is the world's by then. */
+            OpenGl_TakeFlatPixels(first, count);
+            OpenGl_EndWorldBatch();
+        } else {
+            OpenGl_DrawOnSurfaceBatch(first, count);
+        }
         break;
     }
+}
+
+/* Notes a run of triangles for once the world is drawn. More than a picture has room for are left out. */
+static void OpenGl_NoteLater(const KeptSet *set, const KeptMoment *moment, u32 first, u32 count, const BatchState *state) {
+    LaterRun *run = &gLaterRuns[gLaterRunCount];
+
+    if (gLaterRunCount == LATER_RUNS_MOST) {
+        return;
+    }
+    run->set = set;
+    if (moment != NULL) {
+        run->moment = *moment;
+    }
+    run->first = first;
+    run->count = count;
+    run->state = *state;
+    gLaterRunCount++;
+}
+
+/* Notes the batch's triangles for once the world is drawn: they are kept, as the batch is emptied. */
+static void OpenGl_NoteBatchLater(void) {
+    if (gLaterVertexCount + gBatchLength > LATER_VERTICES_MOST) {
+        return;
+    }
+    memcpy(&gLaterVertices[gLaterVertexCount], gBatch, gBatchLength * sizeof(gBatch[0]));
+    OpenGl_NoteLater(NULL, NULL, gLaterVertexCount, gBatchLength, &gBatchState);
+    gLaterVertexCount += gBatchLength;
 }
 
 /* Draws the batch, and empties it. */
@@ -1157,7 +1300,20 @@ static void OpenGl_Flush(void) {
     gGl.BindBuffer(GL_ARRAY_BUFFER, gVertexBuffer);
     gGl.BufferData(GL_ARRAY_BUFFER, gBatchLength * sizeof(gBatch[0]), gBatch, GL_STREAM_DRAW);
     OpenGl_DrawBatch(&gBatchState, 0, gBatchLength);
+    if (OpenGl_HasLaterPart(&gBatchState)) {
+        OpenGl_NoteBatchLater();
+    }
     gBatchLength = 0;
+}
+
+/* Tells the vertex shader the moment kept triangles are drawn at. */
+static void OpenGl_SetMoment(const KeptMoment *moment) {
+    gGl.Uniform1f(gFractionLocation, moment->fraction);
+    /* By rows, which OpenGL is told to turn into its columns. */
+    gGl.UniformMatrix3fv(gCameraNowLocation, 1, GL_TRUE, moment->rotation_now);
+    gGl.UniformMatrix3fv(gCameraThenLocation, 1, GL_TRUE, moment->rotation_then);
+    gGl.Uniform3fv(gCameraStepLocation, 1, moment->camera_step);
+    gGl.Uniform1f(gFartherLocation, moment->farther);
 }
 
 /* Adds a part of video memory, its right and bottom exclusive, to what the copy is out of date for. */
@@ -1177,6 +1333,94 @@ static s32 OpenGl_IsStale(s32 x, s32 y, s32 width, s32 height) {
         return OpenGl_IsStale(x, y, VRAM_WIDTH - x, height) || OpenGl_IsStale(0, y, x + width - VRAM_WIDTH, height);
     }
     return x < gStale.right && x + width > gStale.left && y < gStale.bottom && y + height > gStale.top;
+}
+
+/* Binds the vertices of a run noted for once the world is drawn, at its moment, and sets its drawing area. */
+static void OpenGl_BindLaterRun(const LaterRun *run) {
+    if (run->set != NULL) {
+        gGl.BindVertexArray(run->set->vertex_array);
+        OpenGl_SetMoment(&run->moment);
+    } else {
+        gGl.BindVertexArray(gVertexArray);
+    }
+    OpenGl_Scissor(run->state.area);
+    if (OpenGl_DrawingVram()) {
+        OpenGl_MarkStale(run->state.area.left / (s32)gScale, run->state.area.top / (s32)gScale,
+                         run->state.area.right / (s32)gScale, run->state.area.bottom / (s32)gScale);
+    }
+}
+
+/* Draws the shadows noted since the last time, over the world now drawn (see OpenGl_DrawHiddenOnSurfaceBatch). */
+static void OpenGl_DrawShadowsLater(void) {
+    u32 i;
+
+    for (i = 0; i < gLaterRunCount; i++) {
+        const LaterRun *run = &gLaterRuns[i];
+
+        if (run->state.placement == PLACED_ON_SURFACE) {
+            OpenGl_BindLaterRun(run);
+            gGl.Uniform1i(gTexelsDrawnLocation, run->state.texels_drawn);
+            OpenGl_SetBlending(&run->state);
+            OpenGl_DrawHiddenOnSurfaceBatch(run->first, run->count);
+        }
+    }
+}
+
+/*
+ * Draws what the ground hides of Mega Man over it: the triangles of his
+ * noted since the last time, again, as a tint alone, where they are more
+ * than SILHOUETTE_SLACK behind what is there and the ground drew it. A
+ * pixel tinted becomes a thing's, so that another triangle of his behind
+ * the same ground doesn't tint it twice. The ground that hides him is
+ * nearer than he is, so the game draws it after him: this waits until the
+ * world is drawn.
+ */
+static void OpenGl_DrawSilhouette(void) {
+    BatchState blending = {TRUE, BLENDED_BY_VERTEX, TEXELS_ALL, gNothing, PLACED_PLAYER};
+    u32 i;
+
+    gGl.Uniform1i(gTexelsDrawnLocation, TEXELS_ALL);
+    gGl.Uniform1i(gSilhouetteLocation, TRUE);
+    gGl.Uniform1f(gPullLocation, SILHOUETTE_SLACK);
+    OpenGl_SetBlending(&blending);
+    gGl.Enable(GL_DEPTH_TEST);
+    gGl.DepthFunc(GL_GREATER);
+    gGl.DepthMask(GL_FALSE);
+    gGl.StencilFunc(GL_EQUAL, STENCIL_GROUND, STENCIL_MASK);
+    /* The ground's value less one is a thing's. */
+    gGl.StencilOp(GL_KEEP, GL_KEEP, GL_DECR);
+    for (i = 0; i < gLaterRunCount; i++) {
+        const LaterRun *run = &gLaterRuns[i];
+
+        if (run->state.placement == PLACED_PLAYER) {
+            OpenGl_BindLaterRun(run);
+            gGl.DrawArrays(GL_TRIANGLES, run->first, run->count);
+        }
+    }
+    gGl.Uniform1i(gSilhouetteLocation, FALSE);
+    gGl.Uniform1f(gPullLocation, 0.0f);
+    gGl.DepthFunc(GL_LEQUAL);
+    OpenGl_EndWorldBatch();
+}
+
+/*
+ * Draws all that was given for the world: what the batch holds, then what
+ * was noted for after it, the shadows and Mega Man's silhouette over them.
+ */
+static void OpenGl_FinishWorld(void) {
+    OpenGl_Flush();
+    if (gLaterRunCount > 0) {
+        gGl.BindFramebuffer(GL_FRAMEBUFFER, gTarget.framebuffer->framebuffer);
+        gGl.Viewport(0, 0, gTarget.width * gScale, gTarget.height * gScale);
+        gGl.UseProgram(gProgram);
+        gGl.BindTexture(GL_TEXTURE_2D, gCopy.texture);
+        gGl.BindBuffer(GL_ARRAY_BUFFER, gVertexBuffer);
+        gGl.BufferData(GL_ARRAY_BUFFER, gLaterVertexCount * sizeof(gLaterVertices[0]), gLaterVertices, GL_STREAM_DRAW);
+        OpenGl_DrawShadowsLater();
+        OpenGl_DrawSilhouette();
+    }
+    gLaterRunCount = 0;
+    gLaterVertexCount = 0;
 }
 
 /* Brings the copy up to date if it is out of date for a part of video memory. */
@@ -1430,7 +1674,7 @@ static Placement OpenGl_TrianglePlacement(const GpuVertex *v0, const GpuVertex *
     if (v0->on_surface && v1->on_surface && v2->on_surface) {
         return PLACED_ON_SURFACE;
     }
-    return PLACED_THING;
+    return gSilhouette && style->of_player ? PLACED_PLAYER : PLACED_THING;
 }
 
 /*
@@ -1597,6 +1841,7 @@ static void OpenGl_SetUpProgram(void) {
     gTargetOriginLocation = Gl_UniformLocation(gProgram, "target_origin");
     gTargetSizeLocation = Gl_UniformLocation(gProgram, "target_size");
     gTakingPixelsLocation = Gl_UniformLocation(gProgram, "taking_pixels");
+    gSilhouetteLocation = Gl_UniformLocation(gProgram, "silhouette");
     gPullLocation = Gl_UniformLocation(gProgram, "pull");
     gFractionLocation = Gl_UniformLocation(gProgram, "fraction");
     gCameraNowLocation = Gl_UniformLocation(gProgram, "camera_now");
@@ -1769,6 +2014,15 @@ void OpenGlRenderer_SetBilinearFiltering(s32 bilinear_filtering) {
     gBilinearFiltering = bilinear_filtering;
 }
 
+/* Triangles already batched or kept are placed as they were. */
+void OpenGlRenderer_SetSilhouette(s32 silhouette) {
+    gSilhouette = silhouette;
+}
+
+void OpenGlRenderer_SetShadowsHidden(s32 shadows_hidden) {
+    gShadowsHidden = shadows_hidden;
+}
+
 static u32 OpenGl_ResolutionScale(void) {
     return gScale;
 }
@@ -1780,6 +2034,7 @@ static u32 OpenGl_ResolutionScale(void) {
  */
 static void OpenGl_Keep(KeptRectangle *kept, const char *what, s32 x, s32 y, s32 width, s32 height) {
     OpenGl_CheckInsideVram(what, x, y, width, height);
+    OpenGl_FinishWorld();
     OpenGl_FreshenCopy(x, y, width, height);
     if (kept->width != width || kept->height != height || kept->scale != gScale) {
         Gl_DeleteFramebuffer(&kept->framebuffer);
@@ -1846,7 +2101,7 @@ static void OpenGl_MakePicture(s32 width, s32 height) {
 static void OpenGl_StartPicture(u32 slot) {
     const KeptRectangle *start = &gPictureStarts[slot];
 
-    OpenGl_Flush();
+    OpenGl_FinishWorld();
     OpenGl_MakePicture(start->width, start->height);
     OpenGl_SetTarget(&gPicture, start->x, start->y, start->width, start->height);
     OpenGl_DrawImage(&start->framebuffer, start->scale, 0, 0, start->x, start->y, start->width, start->height,
@@ -1862,7 +2117,7 @@ static void OpenGl_DissolvePicture(double fraction) {
 static GpuFrame OpenGl_FinishPicture(void) {
     GpuFrame picture;
 
-    OpenGl_Flush();
+    OpenGl_FinishWorld();
     OpenGl_SetTarget(&gVram, 0, 0, VRAM_WIDTH, VRAM_HEIGHT);
     if (gPictureSamples > 1) {
         OpenGl_Blit(&gPicture, gPictureScale, 0, 0, &gPictureShown, gPictureScale, 0, 0, gPictureWidth,
@@ -2037,12 +2292,7 @@ static void OpenGl_DrawKept(u32 set_index, u32 first, u32 count, const KeptMomen
     OpenGl_Flush();
     OpenGl_FreshenCopy(0, 0, VRAM_WIDTH, VRAM_HEIGHT);
     gGl.UseProgram(gProgram);
-    gGl.Uniform1f(gFractionLocation, moment->fraction);
-    /* By rows, which OpenGL is told to turn into its columns. */
-    gGl.UniformMatrix3fv(gCameraNowLocation, 1, GL_TRUE, moment->rotation_now);
-    gGl.UniformMatrix3fv(gCameraThenLocation, 1, GL_TRUE, moment->rotation_then);
-    gGl.Uniform3fv(gCameraStepLocation, 1, moment->camera_step);
-    gGl.Uniform1f(gFartherLocation, moment->farther);
+    OpenGl_SetMoment(moment);
     gGl.BindVertexArray(set->vertex_array);
     for (; count > 0; first += run, count -= run) {
         const KeptTriangle *triangle = &set->triangles[first];
@@ -2052,6 +2302,9 @@ static void OpenGl_DrawKept(u32 set_index, u32 first, u32 count, const KeptMomen
             BatchState state = OpenGl_StateAtScale(&triangle->states[i], set->scale);
 
             OpenGl_DrawBatch(&state, first * 3, run * 3);
+            if (OpenGl_HasLaterPart(&state)) {
+                OpenGl_NoteLater(set, moment, first * 3, run * 3, &state);
+            }
         }
     }
 }

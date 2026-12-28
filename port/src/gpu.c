@@ -15,6 +15,7 @@
 #include "precision.h"
 #include "renderer.h"
 #include "screen_motion.h"
+#include "silhouette.h"
 #include "texel_scroll.h"
 #include "vram_writes.h"
 #include "widescreen.h"
@@ -620,6 +621,7 @@ static void Gpu_RunPolygon(const u32 *words) {
                    && ((command & PRIMITIVE_GOURAUD) || (style->textured && !style->raw_texture));
     Gpu_SetClut(style, clut);
     style->of_ground = Gpu_InGroundOrder(start, vertices, polygon.vertex_count);
+    style->of_player = Silhouette_HoldsPlayer(start);
     if (Gpu_IsProjected(vertices, polygon.vertex_count)) {
         Widescreen_NoteProjected();
         Widescreen_SqueezeProjected(style);
@@ -1149,6 +1151,14 @@ void Gpu_SetSupersampling(s32 supersampling) {
 
 void Gpu_SetBilinearFiltering(s32 bilinear_filtering) {
     OpenGlRenderer_SetBilinearFiltering(bilinear_filtering);
+}
+
+void Gpu_SetShadowsHidden(s32 shadows_hidden) {
+    OpenGlRenderer_SetShadowsHidden(shadows_hidden);
+}
+
+void Gpu_SetSilhouette(s32 silhouette) {
+    OpenGlRenderer_SetSilhouette(silhouette);
 }
 
 u32 Gpu_ResolutionScale(void) {

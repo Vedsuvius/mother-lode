@@ -28,6 +28,7 @@
 #include "player_input.h"
 #include "renderer.h"
 #include "settings.h"
+#include "silhouette.h"
 #include "widescreen.h"
 #include "window.h"
 
@@ -351,7 +352,10 @@ void Video_VBlank(void) {
     Gpu_SetMultisampling(gSettings.msaa);
     Gpu_SetSupersampling(gSettings.supersampling);
     Gpu_SetBilinearFiltering(gSettings.bilinear_filtering);
-    ModelDetail_SetFull(gSettings.full_detail_models);
+    Gpu_SetShadowsHidden(gSettings.hidden_shadows);
+    Gpu_SetSilhouette(gSettings.terrain_silhouette && gSettings.precise_geometry);
+    Silhouette_Set(gSettings.terrain_silhouette && gSettings.precise_geometry);
+    ModelDetail_Set(gSettings.full_detail_models, gSettings.precise_geometry);
     Gte_SetFog(gSettings.fog);
     Haze_Set(gSettings.haze);
     DrawDistance_Set(gSettings.draw_distance, gSettings.fog, gSettings.haze);

@@ -24,6 +24,14 @@
 /* The colour that adds nothing to the picture, and takes nothing from it. */
 #define NO_COLOR 0
 
+/* D_80078C88: what each display buffer's drawing is kept within during a wipe, a RECT for each. */
+#define WIPE_AREAS 0x80078C88
+/* How many rows of video memory the second display buffer is below the first. */
+#define BUFFER_ROWS 256
+/* The words of the primitive that sets the drawing area, after its tag: its top left, then its bottom right. */
+#define AREA_TOP_LEFT_WORD 1
+#define AREA_BOTTOM_RIGHT_WORD 2
+
 static const Fade *gGameFade;
 static TILE *gGameFadeTiles;
 /* Whether the fade's rectangle was drawn over the frame before, and its colour then. */
@@ -32,6 +40,8 @@ static u32 gColorBefore;
 static u32 gFloodFrameAddress;
 static u32 gSwirlFrameAddress;
 static u32 gRingInFrameAddress;
+static u32 gWipeFrameAddress;
+static const RECT *gWipeAreas;
 
 /* As func_80013610, keeping beside the rectangle it puts over the frame its colour before, if it had one. */
 static void ScreenFade_Draw(void) {
@@ -89,14 +99,33 @@ static void ScreenFade_DrawRingInFrame(void) {
     ScreenFade_DrawEffectFrame(gRingInFrameAddress);
 }
 
+/*
+ * As Fade_WipeFrame, keeping beside the primitive it builds first, which
+ * sets the drawing area, where the area was in the frame before: the other
+ * display buffer's, at this buffer's rows.
+ */
+static void ScreenFade_DrawWipeFrame(void) {
+    const u32 *area = gNextPrimitive;
+    u32 other = !gBufferIndex;
+    const RECT *before = &gWipeAreas[other];
+    s32 top = before->y + ((s32)gBufferIndex - (s32)other) * BUFFER_ROWS;
+
+    Bridge_CallReplaced(gWipeFrameAddress);
+    ScreenMotion_Keep(&area[AREA_TOP_LEFT_WORD], before->x, top);
+    ScreenMotion_Keep(&area[AREA_BOTTOM_RIGHT_WORD], before->x + before->w - 1, top + before->h - 1);
+}
+
 void ScreenFade_Init(void) {
     gGameFade = Memory_HostAddress(Symbols_AddressOf("gFade"));
     gGameFadeTiles = Memory_HostAddress(Symbols_AddressOf("gFadeTiles"));
     gFloodFrameAddress = Symbols_AddressOf("Fade_FloodFrame");
     gSwirlFrameAddress = Symbols_AddressOf("Fade_SwirlFrame");
     gRingInFrameAddress = Symbols_AddressOf("Fade_RingInFrame");
+    gWipeFrameAddress = Symbols_AddressOf("Fade_WipeFrame");
+    gWipeAreas = Memory_HostAddress(WIPE_AREAS);
     Native_Register(DRAW_FADE, NATIVE_FUNCTION(ScreenFade_Draw));
     Native_Register(gFloodFrameAddress, NATIVE_FUNCTION(ScreenFade_DrawFloodFrame));
     Native_Register(gSwirlFrameAddress, NATIVE_FUNCTION(ScreenFade_DrawSwirlFrame));
     Native_Register(gRingInFrameAddress, NATIVE_FUNCTION(ScreenFade_DrawRingInFrame));
+    Native_Register(gWipeFrameAddress, NATIVE_FUNCTION(ScreenFade_DrawWipeFrame));
 }

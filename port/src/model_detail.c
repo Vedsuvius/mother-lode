@@ -2,10 +2,10 @@
 
 #include "memory.h"
 
-/* An instruction that leaves detail out, and what the port writes in its place. */
+/* An instruction of the game's, and what the port writes in its place. */
 typedef struct Rewrite {
     u32 address;
-    u32 full_detail;
+    u32 replacement;
 } Rewrite;
 
 /* addu $v0, $zero, $zero: the limit is never nearer than the depth. */
@@ -19,7 +19,11 @@ typedef struct Rewrite {
 /* beq $zero, $zero past working out the sides to leave out, which leaves them none, as D_8007CED0 does. */
 #define NO_SIDE_LEFT_OUT 0x10000025
 
-#define REWRITES 18
+/* addu $v0, $zero, $zero: the quad is never near enough to draw in smaller pieces. */
+#define NEVER_NEAR_ENOUGH 0x00001021
+
+#define FULL_DETAIL_REWRITES 18
+#define WHOLE_QUAD_REWRITES 4
 
 /*
  * Object_DrawRigid and Object_DrawBoned, for models without and with
@@ -59,7 +63,7 @@ typedef struct Rewrite {
  * the sides to leave out, which it takes where D_8007CED0 is set: taken
  * always, no side is left out.
  */
-static const Rewrite gRewrites[REWRITES] = {
+static const Rewrite gFullDetailRewrites[FULL_DETAIL_REWRITES] = {
     {0x80025754, LIMIT_NEVER_NEARER},
     {0x8002577C, LIMIT_NEVER_NEARER},
     {0x80024760, LIMIT_NEVER_NEARER},
@@ -80,27 +84,52 @@ static const Rewrite gRewrites[REWRITES] = {
     {0x80036900, NO_SIDE_LEFT_OUT},
 };
 
+/*
+ * Each of the four functions that draw a tile's finest mesh draws a quad in
+ * smaller pieces, to lessen the PS1's warping of textures, while it is
+ * nearer than D_1F8000A2 and covers more than 0xD00 square pixels of the
+ * screen. The pieces' corners are averages, texels in whole numbers, and a
+ * quad's four texels needn't lie flat across it, so the texture sits a
+ * little differently on a quad drawn in pieces: as the camera moved, a wall
+ * went from one to the other and its texture shifted. Drawn in perspective
+ * a texture doesn't warp, so the pieces aren't needed: these are each
+ * function's comparison of the depth, and no quad is near enough.
+ */
+static const Rewrite gWholeQuadRewrites[WHOLE_QUAD_REWRITES] = {
+    {0x80030DE0, NEVER_NEAR_ENOUGH},
+    {0x800345BC, NEVER_NEAR_ENOUGH},
+    {0x80036624, NEVER_NEAR_ENOUGH},
+    {0x80038910, NEVER_NEAR_ENOUGH},
+};
+
 /* The game's instructions at those addresses, read from it the first time, to put back. */
-static u32 gOriginals[REWRITES];
+static u32 gFullDetailOriginals[FULL_DETAIL_REWRITES];
+static u32 gWholeQuadOriginals[WHOLE_QUAD_REWRITES];
 static s32 gOriginalsRead;
 
-static void ModelDetail_ReadOriginals(void) {
+static void ModelDetail_ReadOriginals(const Rewrite *rewrites, u32 *originals, u32 count) {
     u32 i;
 
-    for (i = 0; i < REWRITES; i++) {
-        gOriginals[i] = *(u32 *)Memory_HostAddress(gRewrites[i].address);
+    for (i = 0; i < count; i++) {
+        originals[i] = *(u32 *)Memory_HostAddress(rewrites[i].address);
     }
-    gOriginalsRead = TRUE;
 }
 
 /* Written every frame, which costs next to nothing, so that it holds from when the game's code is loaded. */
-void ModelDetail_SetFull(s32 full) {
+static void ModelDetail_Write(const Rewrite *rewrites, const u32 *originals, u32 count, s32 replaced) {
     u32 i;
 
+    for (i = 0; i < count; i++) {
+        *(u32 *)Memory_HostAddress(rewrites[i].address) = replaced ? rewrites[i].replacement : originals[i];
+    }
+}
+
+void ModelDetail_Set(s32 full, s32 whole_quads) {
     if (!gOriginalsRead) {
-        ModelDetail_ReadOriginals();
+        ModelDetail_ReadOriginals(gFullDetailRewrites, gFullDetailOriginals, FULL_DETAIL_REWRITES);
+        ModelDetail_ReadOriginals(gWholeQuadRewrites, gWholeQuadOriginals, WHOLE_QUAD_REWRITES);
+        gOriginalsRead = TRUE;
     }
-    for (i = 0; i < REWRITES; i++) {
-        *(u32 *)Memory_HostAddress(gRewrites[i].address) = full ? gRewrites[i].full_detail : gOriginals[i];
-    }
+    ModelDetail_Write(gFullDetailRewrites, gFullDetailOriginals, FULL_DETAIL_REWRITES, full);
+    ModelDetail_Write(gWholeQuadRewrites, gWholeQuadOriginals, WHOLE_QUAD_REWRITES, whole_quads);
 }

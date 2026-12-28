@@ -72,6 +72,8 @@ control and rebinds it, for the keyboard, the mouse and the controller.
 - **Saves as files**, rather than the memory card system.
 - **Optional extras**: a crosshair dot where your shots go, crystals and
   refills that stay longer before they vanish, and shadows under them.
+- **Experimental settings**, off by default, on the Graphics tab: shadows
+  properly hidden by terrain and a silhouette mode that displays a silhouette of Mega Man rather than cutting away terrain when there's something between the character and the camera.
 - **Quit to title**: Quit asks whether to go back to the title screen or
   close the game.
 
@@ -85,8 +87,7 @@ This is an early release and has not been tested in a 100% completion runthrough
 - Some effects may still jitter at high FPS
 - Some cases where the screen squishes while opening the menu for a couple frames
 - Flickering legs on shield enemies
-- Shadows create a hole in terrain in some situations
-- Some texture warping still present in some spots
+- Shadows create a hole in terrain in some situations (the experimental Hidden shadows setting avoids it)
 - Some models may distort at high FPS
 - Cutscenes may have visual issues at high FPS, widescreen, etc. Game issues are being tackled before cutscenes.
 

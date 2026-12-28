@@ -9,6 +9,7 @@
 #include <SDL3/SDL.h>
 
 #include "cpu.h"
+#include "fps_counter.h"
 #include "interrupts.h"
 #include "platform.h"
 #include "product.h"
@@ -81,6 +82,9 @@ static void Port_SleepUntilDue(void) {
 
     if (seconds > 0) {
         SDL_DelayPrecise((Uint64)(seconds * SDL_NS_PER_SECOND));
+#ifdef DEVELOPMENT
+        FpsCounter_NoteIdle(seconds);
+#endif
     } else {
         Platform_Yield();
     }

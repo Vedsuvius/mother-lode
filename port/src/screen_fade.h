@@ -26,6 +26,13 @@
  * from a picture changed since, so each is kept as of a frame that does so
  * (screen_motion.h): frames drawn between the game's show that picture
  * dissolving into this frame's.
+ *
+ * And the three wipes, across, down and out from the middle, as into
+ * Roll's development screen: the game stops clearing the display buffers
+ * and draws each frame only within a strip or box that grows a step a
+ * frame, over the old picture. The port keeps beside the primitive that
+ * sets that drawing area where the area was in the frame before, so the
+ * edge moves in frames drawn between the game's too.
  */
 void ScreenFade_Init(void);
 

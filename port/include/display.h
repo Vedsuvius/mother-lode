@@ -19,6 +19,7 @@ typedef struct {
 } DisplayBuffer;
 
 #define SCREEN_WIDTH 320
+#define FADE_IDLE 0 /* Fade.direction while no fade runs */
 #define FADE_OUT -1
 
 enum {

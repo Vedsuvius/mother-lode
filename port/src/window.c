@@ -23,6 +23,7 @@
 #include "capture.h"
 #ifdef DEVELOPMENT
 #include "corner_match.h"
+#include "fps_counter.h"
 #endif
 #include "gl.h"
 #include "gpu.h"
@@ -91,6 +92,9 @@ static void Window_Draw(void) {
     gSwapStartSeconds = Platform_Seconds();
     SDL_GL_SwapWindow(gWindow);
     gSwapEndSeconds = Platform_Seconds();
+#ifdef DEVELOPMENT
+    FpsCounter_NoteIdle(gSwapEndSeconds - gSwapStartSeconds);
+#endif
 }
 
 /*

@@ -79,6 +79,9 @@ static const u32 gSummaryUnknownOffsets[] = {0x128, 0x129, 0x12E};
 #define SUMMARY_PLACE_OFFSET 0x12F
 #define SUMMARY_PLAY_TIME_OFFSET 0x138
 #define PLACE_NO_SAVE 26 /* gPlaceNames's "No save data" */
+/* gPlaceNames spells this place Carlbania; everywhere else the game has Calbania, as the list does. */
+#define PLACE_CALBANIA 12
+#define CALBANIA_NAME "Calbania"
 #define NO_PLAY_TIME (-1)
 
 /* Play times are counted in frames, and shown as hours, minutes and seconds of two digits each. */
@@ -230,6 +233,10 @@ static void Saves_ShowOnCard(const u8 *data) {
 static void Saves_PlaceName(u8 place, char *name, u32 size) {
     if (place >= gGamePlaceNames[0] / sizeof(u16)) {
         snprintf(name, size, "?");
+        return;
+    }
+    if (place == PLACE_CALBANIA) {
+        snprintf(name, size, CALBANIA_NAME);
         return;
     }
     MessageText_Decode((const u8 *)gGamePlaceNames + gGamePlaceNames[place], name, size);

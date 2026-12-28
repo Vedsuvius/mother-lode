@@ -13,6 +13,7 @@
 #include "native.h"
 #include "object.h"
 #include "scratchpad.h"
+#include "silhouette.h"
 #include "symbols.h"
 
 /*
@@ -575,7 +576,9 @@ static void ExactCamera_DrawPlayer(void) {
         ExactCamera_PlayerBonePlace(player, bone, place);
         ExactCamera_AddPart(&player->bone_matrices[bone], &player->bone_positions[bone], place);
     }
+    Silhouette_StartPlayer();
     ExactCamera_RunAtPlace(gPlayerDrawAddress, &player->object);
+    Silhouette_EndPlayer();
 }
 
 static void ExactCamera_DrawBoned(Object20 *object, u8 *animation_data) {

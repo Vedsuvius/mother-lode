@@ -84,6 +84,8 @@ static void Settings_SetDefaults(void) {
     gSettings.fog = TRUE;
     gSettings.haze = TRUE;
     gSettings.drop_shadows = FALSE;
+    gSettings.hidden_shadows = FALSE;
+    gSettings.terrain_silhouette = FALSE;
     gSettings.fast_loading = TRUE;
     gSettings.skip_opening = FALSE;
     gSettings.camera_collision = FALSE;
@@ -312,6 +314,10 @@ static void Settings_Set(const char *name, const char *value, u32 line_number) {
         valid = Settings_ParseYesNo(value, &gSettings.haze);
     } else if (strcmp(name, "drop_shadows") == 0) {
         valid = Settings_ParseYesNo(value, &gSettings.drop_shadows);
+    } else if (strcmp(name, "hidden_shadows") == 0) {
+        valid = Settings_ParseYesNo(value, &gSettings.hidden_shadows);
+    } else if (strcmp(name, "terrain_silhouette") == 0) {
+        valid = Settings_ParseYesNo(value, &gSettings.terrain_silhouette);
     } else if (strcmp(name, "fast_loading") == 0) {
         valid = Settings_ParseYesNo(value, &gSettings.fast_loading);
     } else if (strcmp(name, "skip_opening") == 0) {
@@ -469,6 +475,17 @@ void Settings_Save(void) {
     fputs("# Whether the crystals and refills enemies leave have a round shadow, yes or no. The game has none.\n",
           file);
     fprintf(file, "drop_shadows = %s\n\n", gSettings.drop_shadows ? "yes" : "no");
+    fputs("# Whether a shadow is hidden by a wall or block in front of it, and by the feet that stand on it, yes\n",
+          file);
+    fputs("# or no. Without, it is drawn over them whenever the game's order has it later. Needs precise geometry.\n",
+          file);
+    fprintf(file, "hidden_shadows = %s\n\n", gSettings.hidden_shadows ? "yes" : "no");
+    fputs("# Whether the ground between Mega Man and the camera stays solid, with what it hides of him drawn over\n",
+          file);
+    fputs("# it as a tinted shape, rather than whole pieces of it turning see-through as the game has them, yes or\n",
+          file);
+    fputs("# no. Needs precise geometry.\n", file);
+    fprintf(file, "terrain_silhouette = %s\n\n", gSettings.terrain_silhouette ? "yes" : "no");
     fputs("# Whether to load as fast as the game takes its files in, rather than at the PS1's disc speed, with the\n",
           file);
     fputs("# music and the screen fading out faster between areas, yes or no. Audio played straight from the\n",

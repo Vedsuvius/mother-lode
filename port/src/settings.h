@@ -79,11 +79,13 @@ typedef struct Settings {
     u32 msaa;                   /* samples of each pixel: 1, 2, 4 or MSAA_MAX (see Gpu_SetMultisampling) */
     s32 bilinear_filtering;     /* see Gpu_SetBilinearFiltering */
     s32 widescreen;             /* to fill a window wider than the TV's shape, showing more of the scene (see video.c) */
-    s32 full_detail_models;     /* see ModelDetail_SetFull */
+    s32 full_detail_models;     /* see ModelDetail_Set */
     DrawDistance draw_distance;
     s32 fog;                    /* see Gte_SetFog */
     s32 haze;                   /* see haze.h */
     s32 drop_shadows;           /* see Pickups_AddShadows */
+    s32 hidden_shadows;         /* see Gpu_SetShadowsHidden */
+    s32 terrain_silhouette;     /* see silhouette.h */
     s32 fast_loading;           /* see fast_loading.h */
     s32 skip_opening;           /* to go from the boot logos to the title without the opening (see player_input.c) */
     s32 camera_collision;       /* see camera_collision.h */

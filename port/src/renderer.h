@@ -109,6 +109,8 @@ typedef struct GpuStyle {
     s32 own_middle;
     /* a polygon of the area's ground, its cells or tiles (ground_packets.h), but a tile's back face (gpu.c) */
     s32 of_ground;
+    /* a polygon of Mega Man's model (silhouette.h) */
+    s32 of_player;
 } GpuStyle;
 
 GpuBounds Gpu_TriangleBounds(const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2);
@@ -294,5 +296,11 @@ void OpenGlRenderer_SetSupersampling(s32 supersampling);
 
 /* The OpenGL renderer filters 3D polygons' texels bilinearly (see gpu.h), or not. */
 void OpenGlRenderer_SetBilinearFiltering(s32 bilinear_filtering);
+
+/* The OpenGL renderer hides shadows behind what is in front of them (see gpu.h), or not. */
+void OpenGlRenderer_SetShadowsHidden(s32 shadows_hidden);
+
+/* The OpenGL renderer draws what of Mega Man the ground hides as a silhouette over it (see gpu.h), or not. */
+void OpenGlRenderer_SetSilhouette(s32 silhouette);
 
 #endif /* RENDERER_H */

@@ -5,6 +5,7 @@
 #include <SDL3/SDL.h>
 
 #include "audio.h"
+#include "banner.h"
 #include "boot.h"
 #include "bridge.h"
 #include "button_glyphs.h"
@@ -48,6 +49,7 @@
 #include "screen_fade.h"
 #include "settings.h"
 #include "shadows.h"
+#include "silhouette.h"
 #include "snow.h"
 #include "tile_layers.h"
 #include "video.h"
@@ -166,9 +168,11 @@ int main(int argument_count, char **arguments) {
     GlowStrands_Init();
     ScreenFade_Init();
     Shadows_Init();
+    Silhouette_Init();
     MessageMotion_Init();
     TileLayers_Init();
     IslandMap_Init();
+    Banner_Init();
     Pickups_Init();
     Quit_Init();
     Crosshair_Init();

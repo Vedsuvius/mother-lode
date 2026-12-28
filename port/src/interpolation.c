@@ -527,11 +527,31 @@ static Frame *Interpolation_StartFrame(s32 x, s32 y, s32 width, s32 height) {
 }
 
 /*
+ * Starts keeping a frame drawn into the display buffer a rectangle of video
+ * memory is part of: one a frame was drawn into before, at the display's
+ * size now. NULL if it is part of none.
+ */
+static Frame *Interpolation_StartFrameAround(s32 x, s32 y, s32 width, s32 height) {
+    u32 i;
+
+    for (i = 0; i < FRAMES; i++) {
+        const Frame *drawn = &gFrames[i];
+
+        if (Interpolation_IsDisplayBuffer(drawn->width, drawn->height)
+            && Interpolation_Inside(drawn, x, y, width, height)) {
+            return Interpolation_StartFrame(drawn->x, drawn->y, drawn->width, drawn->height);
+        }
+    }
+    return NULL;
+}
+
+/*
  * Where to keep an operation that draws into a rectangle of video memory:
  * the next of the frame being drawn into the display buffer it is inside,
  * as the game draws parts of a frame, such as its minimap, with a drawing
  * area of their own; or of a new frame, if it is a display buffer, as the
- * game clears one to start a frame. NULL if it can't be kept, which spoils
+ * game clears one to start a frame, or part of one, as a wipe's frames
+ * start in a strip of it (screen_fade.h). NULL if it can't be kept, which spoils
  * whatever the operation draws over, or if it draws nothing, as the fill
  * the game clears all of video memory with does: the PS1 takes its width
  * of 1024 as none.
@@ -546,6 +566,8 @@ static Operation *Interpolation_Add(OperationKind kind, s32 x, s32 y, s32 width,
     frame = Interpolation_Recording(x, y, width, height);
     if (frame == NULL && Interpolation_IsDisplayBuffer(width, height)) {
         frame = Interpolation_StartFrame(x, y, width, height);
+    } else if (frame == NULL) {
+        frame = Interpolation_StartFrameAround(x, y, width, height);
     }
     if (frame == NULL || frame->count == OPERATIONS_MOST) {
         Interpolation_Spoil(x, y, width, height);
@@ -1004,10 +1026,19 @@ static void Interpolation_SettleTexelsRound(Frame *frame) {
     Interpolation_GiveTextureStarts(frame);
 }
 
+/* Whether the drawing area an operation is drawn within isn't where it was in the frame before. Fills have none. */
+static s32 Interpolation_AreaMoves(const Operation *operation) {
+    const GpuStyle *style = &operation->style;
+
+    return operation->kind != OPERATION_FILL
+        && (style->area_before.left != style->area_left || style->area_before.top != style->area_top
+            || style->area_before.right != style->area_right || style->area_before.bottom != style->area_bottom);
+}
+
 /*
  * Whether drawing a frame again changes it: it dissolves, or a vertex of a
- * triangle, rectangle or line can move, or a colour change or a texture
- * scroll.
+ * triangle, rectangle or line can move, or a colour change, a texture
+ * scroll or a drawing area that moves.
  */
 static s32 Interpolation_Moves(const Frame *frame) {
     u32 i;
@@ -1019,7 +1050,7 @@ static s32 Interpolation_Moves(const Frame *frame) {
     for (i = 0; i < frame->count; i++) {
         const Operation *operation = &frame->operations[i];
 
-        if (operation->color_changes || operation->texels == TEXELS_SCROLLED) {
+        if (operation->color_changes || operation->texels == TEXELS_SCROLLED || Interpolation_AreaMoves(operation)) {
             return TRUE;
         }
         for (vertex = 0; vertex < Interpolation_MovingVertices(operation->kind); vertex++) {
@@ -1738,11 +1769,7 @@ static void Interpolation_FindPastEdges(void) {
  * (Renderer.keep_triangle), if its corners move in a way it knows.
  */
 static s32 Interpolation_OnlyMoves(const Operation *operation) {
-    const GpuStyle *style = &operation->style;
-
-    return !operation->color_changes && operation->texels != TEXELS_SCROLLED
-        && style->area_before.left == style->area_left && style->area_before.top == style->area_top
-        && style->area_before.right == style->area_right && style->area_before.bottom == style->area_bottom;
+    return !operation->color_changes && operation->texels != TEXELS_SCROLLED && !Interpolation_AreaMoves(operation);
 }
 
 /* Whether an operation is a triangle whose every corner moves between places in the world or a view. */
