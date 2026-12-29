@@ -1150,7 +1150,27 @@ void Gpu_StoreImage(s32 x, s32 y, s32 width, s32 height, u16 *pixels) {
     gRenderer->store_image(x, y, width, height, pixels);
 }
 
+/*
+ * The GPU keeps only as many bits of a move's places as video memory is
+ * across or down, so a place past an edge is that far in from the other:
+ * Saul Kada's island moves a strip from x 1360, which is x 336.
+ */
+static s32 Gpu_PlaceInVram(s32 place, s32 extent) {
+    return place & (extent - 1);
+}
+
+/* And of its size less one, so a size of 0 is the most there is. */
+static s32 Gpu_SizeInVram(s32 size, s32 extent) {
+    return ((size - 1) & (extent - 1)) + 1;
+}
+
 void Gpu_MoveImage(s32 from_x, s32 from_y, s32 width, s32 height, s32 x, s32 y) {
+    from_x = Gpu_PlaceInVram(from_x, VRAM_WIDTH);
+    from_y = Gpu_PlaceInVram(from_y, VRAM_HEIGHT);
+    x = Gpu_PlaceInVram(x, VRAM_WIDTH);
+    y = Gpu_PlaceInVram(y, VRAM_HEIGHT);
+    width = Gpu_SizeInVram(width, VRAM_WIDTH);
+    height = Gpu_SizeInVram(height, VRAM_HEIGHT);
     VramWrites_Note(x, y, width, height);
     Widescreen_NoteMove(from_x, from_y, width, height, x, y);
     Interpolation_NoteTransfer(TRANSFER_MOVE, x, y, width, height);
