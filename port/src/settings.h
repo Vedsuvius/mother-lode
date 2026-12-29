@@ -95,6 +95,7 @@ typedef struct Settings {
     FpsCap fps_cap;             /* how many pictures to show a second, and whether between the game's frames */
     s32 show_fps;               /* to show how many pictures the window shows a second (see fps_counter.h) */
     s32 fullscreen;
+    s32 check_for_updates;      /* to ask the releases' page for the latest version at each start (see update.h) */
     ControlScheme control_scheme; /* the keyboard's bindings, and use_mouse, that Reset controls puts back */
     Binding bindings[CONTROL_COUNT][COLUMN_COUNT];
     s32 use_mouse; /* whether a click gives the game the mouse (see Input_Read) */

@@ -34,7 +34,10 @@ Then:
    that it doesn't know the program, since it isn't signed: choose "More
    info", then "Run anyway". On Linux, mark the AppImage as executable (in
    its file properties, or with `chmod +x`) and run it.
-3. On first run, you'll be prompted to select your disc image.
+3. Choose Play. On first run, you'll be prompted to select your disc image.
+
+When a newer version is out, the first screen offers to download it and
+update in place. Your settings and saves are kept.
 
 On a Steam Deck, do step 3 in Desktop Mode. Then choose "Add to Steam" from
 the AppImage's right-click menu to play it from Gaming Mode.

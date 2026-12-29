@@ -75,7 +75,7 @@ static s32 DiscChoice_Ask(char *path) {
     SDL_SetStringProperty(properties, SDL_PROP_FILE_DIALOG_TITLE_STRING, "Choose Mega Man Legends 2's disc image");
     SDL_ShowFileDialogWithProperties(SDL_FILEDIALOG_OPENFILE, DiscChoice_OnAnswer, &answer, properties);
     SDL_DestroyProperties(properties);
-    /* The answer can come through SDL's events, so they are taken while waiting; there is no window for them yet. */
+    /* The answer can come through SDL's events, so they are taken while waiting. */
     while (!SDL_GetAtomicInt(&answer.answered)) {
         while (SDL_PollEvent(&event)) {
         }
@@ -89,6 +89,20 @@ static s32 DiscChoice_Ask(char *path) {
     return path[0] != '\0';
 }
 
+void DiscChoice_Change(void) {
+    char problem[PROBLEM_SIZE];
+    char path[PLATFORM_PATH_SIZE];
+
+    while (DiscChoice_Ask(path)) {
+        if (DiscChoice_OpenGame(path, problem)) {
+            DiscImage_Close();
+            Settings_SetDiscImage(path);
+            return;
+        }
+        DiscChoice_Tell(path, problem, "");
+    }
+}
+
 void DiscChoice_Open(const char *argument) {
     char problem[PROBLEM_SIZE];
     char path[PLATFORM_PATH_SIZE];
@@ -98,9 +112,6 @@ void DiscChoice_Open(const char *argument) {
             Port_Fatal("%s: %s", argument, problem);
         }
         return;
-    }
-    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
-        Port_Fatal("can't start SDL's video (%s)", SDL_GetError());
     }
     if (gSettings.disc_image[0] != '\0') {
         if (DiscChoice_OpenGame(gSettings.disc_image, problem)) {

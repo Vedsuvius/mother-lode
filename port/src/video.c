@@ -6,14 +6,16 @@
  * much narrower, so that the picture, stretched across, shows more of the
  * scene at its right shape (widescreen.h). With an fps cap above 30, the
  * picture can be a frame drawn between the game's (interpolation.h). The
- * settings menu, while it is open, is shown over the picture (menu.h), and
- * labels in its top corners: with show_fps, how many pictures the window
- * shows a second, at the left (fps_counter.h), and a capture's notice, at
- * the right (capture.h).
+ * launcher, before the game starts, is shown in the picture's place
+ * (launcher.h). The settings menu, while it is open, is shown over the
+ * picture (menu.h), and labels in its top corners: with show_fps, how many
+ * pictures the window shows a second, at the left (fps_counter.h), and a
+ * capture's notice, at the right (capture.h).
  */
 #include "video.h"
 
 #include "capture.h"
+#include "cheats.h"
 #include "draw_distance.h"
 #include "fps_counter.h"
 #include "game_clock.h"
@@ -22,6 +24,7 @@
 #include "gte.h"
 #include "haze.h"
 #include "interpolation.h"
+#include "launcher.h"
 #include "menu.h"
 #include "menu_font.h"
 #include "model_detail.h"
@@ -143,6 +146,7 @@ static GLint gDisplaySizeLocation;
 static GLint gPictureSizeLocation;
 static GLint gIs24BitLocation;
 static GLuint gOverlayProgram;
+static Overlay gLauncherOverlay;
 static Overlay gMenuOverlay;
 static Overlay gFpsCounterOverlay;
 static Overlay gCaptureNoticeOverlay;
@@ -238,6 +242,16 @@ static void Video_DrawOverlay(Overlay *overlay, const SDL_Surface *picture, s32 
     gGl.DrawArrays(GL_TRIANGLES, 0, 3);
 }
 
+/* The launcher, while it is open, over the whole window from its top left. */
+static void Video_DrawLauncher(s32 width, s32 height) {
+    s32 scale;
+    SDL_Surface *launcher = Launcher_Draw(width, height, &scale);
+
+    if (launcher != NULL) {
+        Video_DrawOverlay(&gLauncherOverlay, launcher, 0, height - launcher->h * scale, scale);
+    }
+}
+
 /* The settings menu, if it is open, over the middle of the window. */
 static void Video_DrawMenu(s32 width, s32 height) {
     s32 scale;
@@ -289,6 +303,7 @@ static void Video_Draw(s32 width, s32 height) {
     if (is_shown) {
         Video_DrawPicture(&frame, width, height);
     }
+    Video_DrawLauncher(width, height);
     Video_DrawLabels(width, height);
     Video_DrawMenu(width, height);
     FpsCounter_NotePicture();
@@ -356,6 +371,7 @@ void Video_VBlank(void) {
     Gpu_SetSilhouette(gSettings.terrain_silhouette && gSettings.precise_geometry);
     Silhouette_Set(gSettings.terrain_silhouette && gSettings.precise_geometry);
     ModelDetail_Set(gSettings.full_detail_models, gSettings.precise_geometry);
+    Cheats_Apply();
     Gte_SetFog(gSettings.fog);
     Haze_Set(gSettings.haze);
     DrawDistance_Set(gSettings.draw_distance, gSettings.fog, gSettings.haze);

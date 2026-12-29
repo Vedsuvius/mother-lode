@@ -461,9 +461,11 @@ static s32 Gpu_Interpolate(s32 from, s32 to, s32 step, s32 steps) {
 
 void Gpu_DrawLinePixels(const Renderer *renderer, const GpuVertex *from, const GpuVertex *to, const GpuStyle *style) {
     s32 steps = MAX(ABS(to->x - from->x), ABS(to->y - from->y));
+    s32 precise = from->precise && to->precise;
     s32 step;
 
     for (step = 0; step <= steps; step++) {
+        float along = steps == 0 ? 0.0f : (float)step / steps;
         GpuVertex pixel = {0};
 
         pixel.x = Gpu_Interpolate(from->x, to->x, step, steps);
@@ -471,6 +473,11 @@ void Gpu_DrawLinePixels(const Renderer *renderer, const GpuVertex *from, const G
         pixel.r = Gpu_Interpolate(from->r, to->r, step, steps);
         pixel.g = Gpu_Interpolate(from->g, to->g, step, steps);
         pixel.b = Gpu_Interpolate(from->b, to->b, step, steps);
+        if (precise) {
+            pixel.precise = TRUE;
+            pixel.precise_x = from->precise_x + (to->precise_x - from->precise_x) * along;
+            pixel.precise_y = from->precise_y + (to->precise_y - from->precise_y) * along;
+        }
         renderer->draw_rectangle(&pixel, 1, 1, style);
     }
 }
@@ -641,14 +648,31 @@ static void Gpu_RunPolygon(const u32 *words) {
     }
 }
 
+/* How far a pixel's middle is from its corner, along each axis. */
+#define PIXEL_MIDDLE 0.5f
+
+/*
+ * A line's end, placed as a polygon's vertex is. Where the GTE put it
+ * exactly, that is the middle of its pixel, and the exact position kept is
+ * the pixel's corner, as a rectangle's is: a line is drawn as its pixels.
+ */
+static void Gpu_SetLineEnd(GpuVertex *end, CornerMotion *motion, const u32 *word) {
+    Gpu_SetPosition(end, *word);
+    Gpu_SetPrecisePosition(end, motion, word);
+    if (end->projected && end->precise) {
+        end->precise_x -= PIXEL_MIDDLE;
+        end->precise_y -= PIXEL_MIDDLE;
+    }
+}
+
 static s32 Gpu_IsPolylineEnd(u32 word) {
     return (word & POLYLINE_TERMINATOR_MASK) == POLYLINE_TERMINATOR;
 }
 
 /*
- * A line or polyline: like a polygon's vertices, without texels. Its
- * vertices move between frames on the screen alone, if the port follows
- * them (screen_motion.h).
+ * A line or polyline: like a polygon's vertices, without texels. One the
+ * GTE projected both ends of is part of a 3D scene, as the spokes behind
+ * Yosyonke's statue are; any other is 2D, as the map's are.
  */
 static void Gpu_RunLine(const u32 *words, const u32 *end) {
     u32 command = words[0] >> 24;
@@ -662,18 +686,23 @@ static void Gpu_RunLine(const u32 *words, const u32 *end) {
     style.semi_transparent = command & PRIMITIVE_SEMI_TRANSPARENT;
     style.dithered = gouraud && (gDraw.draw_mode & DRAW_MODE_DITHER);
     Gpu_SetColor(&from, *words++);
-    motions[0] = Gpu_ScreenMotion(words);
+    Gpu_SetLineEnd(&from, &motions[0], words);
     gone[0] = ScreenMotion_Gone(words);
-    Gpu_SetPosition(&from, *words++);
+    words++;
     while (words < end && !((command & PRIMITIVE_POLYLINE) && Gpu_IsPolylineEnd(*words))) {
         to = from;
         if (gouraud) {
             Gpu_SetColor(&to, *words++);
         }
-        motions[1] = Gpu_ScreenMotion(words);
+        Gpu_SetLineEnd(&to, &motions[1], words);
         gone[1] = ScreenMotion_Gone(words);
-        Gpu_SetPosition(&to, *words++);
-        Widescreen_Squeeze(&style, MIN(from.x, to.x), MAX(from.x, to.x) + 1);
+        words++;
+        if (from.projected && to.projected) {
+            Widescreen_NoteProjected();
+            Widescreen_SqueezeProjected(&style);
+        } else {
+            Widescreen_Squeeze(&style, MIN(from.x, to.x), MAX(from.x, to.x) + 1);
+        }
         Gpu_DrawLine(&from, &to, motions, &style, gone[0] || gone[1]);
         from = to;
         motions[0] = motions[1];

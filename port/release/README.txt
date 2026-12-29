@@ -12,7 +12,15 @@ Playing
 1. Unzip this folder anywhere, and keep its files together.
 2. Double-click motherlode.exe. Windows may warn that it doesn't know the
    program, since it isn't signed: choose "More info", then "Run anyway".
-3. On first run, you'll be prompted to select your disc image.
+3. Choose Play. On first run, you'll be prompted to select your disc image.
+
+Updating
+--------
+
+Mother Lode's first screen asks github.com whether a newer version is out,
+and offers to download it and put it in this folder in this one's place.
+Your settings and saves aren't touched. The Game tab of the settings has
+"Check for updates", to turn the asking off.
 
 On a keyboard, F1 opens the settings, where the Controls tab shows every key
 and lets you change it.

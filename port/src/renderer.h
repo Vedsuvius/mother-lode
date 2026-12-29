@@ -275,7 +275,8 @@ const Renderer *Gpu_Renderer(void);
 /*
  * Draws a line as the GPU does, with `renderer`: a pixel for each step along
  * its longer side, each a rectangle of one pixel, its colour part of the way
- * from one end's to the other's.
+ * from one end's to the other's, and its exact position too if both ends
+ * have one.
  */
 void Gpu_DrawLinePixels(const Renderer *renderer, const GpuVertex *from, const GpuVertex *to, const GpuStyle *style);
 

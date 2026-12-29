@@ -15,11 +15,11 @@
  * With the silhouette, the game's quads stay solid, and the renderer draws
  * what of Mega Man the ground hides over it, as a tinted shape of him
  * (Gpu_SetSilhouette): exactly the pixels hidden, and nothing behind the
- * ground shown. While he leaves a room or arrives in one, as through a
- * door, and while the picture fades, there is no silhouette.
+ * ground shown. In a cutscene, while he leaves a room or arrives in one,
+ * as through a door, and while the picture fades, there is no silhouette.
  */
 
-/* Finds the game's room change and fade. */
+/* Finds the game's camera, room change and fade. */
 void Silhouette_Init(void);
 
 /* Has the tiles' quads stay solid in front of Mega Man, or go see-through as the game has them. */

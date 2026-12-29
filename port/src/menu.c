@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "cheats.h"
 #include "controls.h"
 #include "game_clock.h"
 #include "gpu.h"
@@ -101,7 +102,6 @@ static const char *const gBindingColumnHeadings[COLUMN_COUNT] = {"Key", "Alt key
 /* The line saying what the buttons do, and the gap between each button's. */
 #define PROMPTS_SIZE 128
 #define PROMPT_GAP "   "
-#define TEXT_SIZE 128
 #define VERSION_TEXT "Version " PRODUCT_VERSION
 
 typedef enum MenuItemKind {
@@ -118,6 +118,12 @@ typedef enum MenuItemKind {
     MENU_ITEM_MOUSE_SENSITIVITY,
     MENU_ITEM_STICK_TURN_SPEED,
     MENU_ITEM_RESET_CONTROLS,
+    MENU_ITEM_MAX_MONEY,
+#ifdef DEVELOPMENT
+    MENU_ITEM_WARP_STAGE,
+    MENU_ITEM_WARP_ROOM,
+    MENU_ITEM_WARP,
+#endif
     MENU_ITEM_HEADING,
     MENU_ITEM_CHOICE, /* one of Menu_Pick's */
 } MenuItemKind;
@@ -232,6 +238,10 @@ static const MenuItem gGameItems[] = {
                 "While Mega Man fires, a dot shows where his shots go, unless he is locked on, as the reticle shows "
                 "that.",
                 &gSettings.crosshair),
+    YES_NO_ITEM("Check for updates",
+                "Asks github.com for the latest version each time Mother Lode starts, for its first screen to "
+                "offer.",
+                &gSettings.check_for_updates),
     ITEM("Quit", "Goes back to the title screen or ends the game, asking first. What was done since the game "
                  "was last saved is lost.",
          MENU_ITEM_QUIT),
@@ -294,6 +304,22 @@ static const MenuItem gControlsItems[] = {
     BINDING_ITEM(CONTROL_MENU_RIGHT),
 };
 
+static const MenuItem gCheatsItems[] = {
+    YES_NO_ITEM("Infinite life", "Mega Man's life stays full. Cheats are off again each time Mother Lode starts.",
+                &gCheats.infinite_life),
+    YES_NO_ITEM("Infinite energy", "The special weapon's energy stays full.", &gCheats.infinite_energy),
+    YES_NO_ITEM("Infinite zenny", "Zenny stay at the most the game counts, whatever is spent.",
+                &gCheats.infinite_money),
+    ITEM("Max zenny", "Gives the most zenny the game counts, once.", MENU_ITEM_MAX_MONEY),
+#ifdef DEVELOPMENT
+    HEADING_ITEM("Development: warp"),
+    ITEM("Stage", "The stage to warp to. A warp skips the story on the way and can break a save.",
+         MENU_ITEM_WARP_STAGE),
+    ITEM("Room", "The room of the stage. One with no floor at its middle stops the game.", MENU_ITEM_WARP_ROOM),
+    ITEM("Warp", "Goes to the stage and room, as through a door, and closes the menu.", MENU_ITEM_WARP),
+#endif
+};
+
 static const MenuPrompts gSettingsPrompts = {"change", NULL, "close"};
 static const MenuPrompts gControlsPrompts = {"column", "bind", "close"};
 
@@ -303,6 +329,7 @@ typedef enum MenuTab {
     TAB_GRAPHICS,
     TAB_GAME,
     TAB_CONTROLS,
+    TAB_CHEATS,
     TAB_COUNT
 } MenuTab;
 
@@ -311,6 +338,7 @@ static const MenuPage gTabs[TAB_COUNT] = {
     [TAB_GRAPHICS] = {"Graphics", gGraphicsItems, SDL_arraysize(gGraphicsItems), &gSettingsPrompts},
     [TAB_GAME] = {"Game", gGameItems, SDL_arraysize(gGameItems), &gSettingsPrompts},
     [TAB_CONTROLS] = {"Controls", gControlsItems, SDL_arraysize(gControlsItems), &gControlsPrompts},
+    [TAB_CHEATS] = {"Cheats", gCheatsItems, SDL_arraysize(gCheatsItems), &gSettingsPrompts},
 };
 
 /* The whole window is darkened behind the panel, so that the menu stands out from the game. */
@@ -448,8 +476,18 @@ static void Menu_Change(const MenuItem *item, s32 step) {
     case MENU_ITEM_STICK_TURN_SPEED:
         Settings_StepStickTurnSpeed(step);
         break;
+#ifdef DEVELOPMENT
+    case MENU_ITEM_WARP_STAGE:
+        Cheats_StepWarpStage(step);
+        break;
+    case MENU_ITEM_WARP_ROOM:
+        Cheats_StepWarpRoom(step);
+        break;
+    case MENU_ITEM_WARP:
+#endif
     case MENU_ITEM_QUIT:
     case MENU_ITEM_RESET_CONTROLS:
+    case MENU_ITEM_MAX_MONEY:
     case MENU_ITEM_HEADING:
     case MENU_ITEM_CHOICE:
         break;
@@ -474,6 +512,15 @@ static void Menu_Choose(const MenuItem *item, const InputState *input) {
     case MENU_ITEM_RESET_CONTROLS:
         Settings_ResetControls();
         break;
+    case MENU_ITEM_MAX_MONEY:
+        Cheats_MaxMoney();
+        break;
+#ifdef DEVELOPMENT
+    case MENU_ITEM_WARP:
+        Cheats_Warp();
+        Menu_Close(input);
+        break;
+#endif
     default:
         Menu_Change(item, 1);
         break;
@@ -587,13 +634,21 @@ static void Menu_WaitUntil(double seconds) {
     }
 }
 
-/* Shows the menu over the game's last picture, with the game paused, until the menu is closed. */
+/*
+ * Shows the menu over the game's last picture, with the game paused, until
+ * the menu is closed. The buttons held as it opens are taken as already
+ * seen, so that the press that opened it, as the launcher's cross does
+ * (launcher.h), isn't a press in it as well.
+ */
 static void Menu_Run(void) {
     InputState input;
     double next_frame = Platform_Seconds();
 
     GameClock_Pause();
     Input_SetMenuOpen(TRUE);
+    Input_Read(&input);
+    gHeldButtons = input.menu_buttons;
+    gMenuButtonHeld = input.menu;
     gOpen = TRUE;
     while (gOpen) {
         Window_Present();
@@ -731,42 +786,18 @@ static void Menu_Text(s32 x, s32 line, const char *text, SDL_Color color) {
     MenuFont_Draw(gRenderer, gPanelX + PANEL_MARGIN + x, gPanelY + PANEL_MARGIN + line * LINE_HEIGHT, text);
 }
 
-/* How much of text fits in `width`: whole characters, from the start. */
-static u32 Menu_FittingLength(const char *text, s32 width) {
-    u32 length = strlen(text);
-
-    while (length > 0 && MenuFont_WidthOf(text, length) > width) {
-        length--;
-    }
-    return length;
-}
-
 /* Writes as much of text as fits in `width` on a line, from `x`. */
 static void Menu_TextCut(s32 x, s32 line, const char *text, s32 width, SDL_Color color) {
-    char cut[TEXT_SIZE];
-    u32 length = MIN(Menu_FittingLength(text, width), sizeof(cut) - 1);
-
-    memcpy(cut, text, length);
-    cut[length] = '\0';
-    Menu_Text(x, line, cut, color);
+    Menu_SetColor(color);
+    MenuFont_DrawLength(gRenderer, gPanelX + PANEL_MARGIN + x, gPanelY + PANEL_MARGIN + line * LINE_HEIGHT, text,
+                        MenuFont_FittingLength(text, width));
 }
 
 /* Writes text on the panel's lines from `line`, at most `line_count` of them, breaking it between words. */
 static void Menu_WrappedText(const char *text, s32 line, s32 line_count, SDL_Color color) {
     for (; *text != '\0' && line_count > 0; line++, line_count--) {
-        u32 length = Menu_FittingLength(text, TEXT_WIDTH);
+        u32 length = MenuFont_LineLength(text, TEXT_WIDTH);
 
-        if (text[length] != '\0') {
-            u32 fits = length;
-
-            while (length > 0 && text[length] != ' ') {
-                length--;
-            }
-            /* A word longer than a line is broken where the line ends. */
-            if (length == 0) {
-                length = fits;
-            }
-        }
         Menu_TextCut(0, line, text, MenuFont_WidthOf(text, length), color);
         text += length;
         while (*text == ' ') {
@@ -812,6 +843,14 @@ static void Menu_DescribeValue(const MenuItem *item, char *text, u32 size) {
     case MENU_ITEM_MOUSE_SENSITIVITY:
         snprintf(text, size, "%u", gSettings.mouse_sensitivity);
         break;
+#ifdef DEVELOPMENT
+    case MENU_ITEM_WARP_STAGE:
+        snprintf(text, size, "%02X", Cheats_WarpStage());
+        break;
+    case MENU_ITEM_WARP_ROOM:
+        snprintf(text, size, "%u", Cheats_WarpRoom());
+        break;
+#endif
     case MENU_ITEM_STICK_TURN_SPEED:
         snprintf(text, size, "%u%%", gSettings.stick_turn_speed);
         break;

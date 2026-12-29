@@ -11,6 +11,7 @@
 #include "button_glyphs.h"
 #include "camera_collision.h"
 #include "capture.h"
+#include "cheats.h"
 #include "cloud_rings.h"
 #include "cpu.h"
 #include "crosshair.h"
@@ -29,6 +30,7 @@
 #include "interpolation.h"
 #include "interrupts.h"
 #include "island_map.h"
+#include "launcher.h"
 #include "library.h"
 #include "memory.h"
 #include "menu_background.h"
@@ -51,6 +53,7 @@
 #include "shadows.h"
 #include "silhouette.h"
 #include "snow.h"
+#include "target_switch.h"
 #include "tile_layers.h"
 #include "video.h"
 #include "widescreen.h"
@@ -75,6 +78,7 @@
 #define MODS_FOLDER_NAME "mods"
 #define OLD_MEMORY_CARD_NAME "card1.mcd"
 
+static char gUserFolder[PLATFORM_PATH_SIZE];
 static char gSettingsPath[PLATFORM_PATH_SIZE];
 static char gSavesFolder[PLATFORM_PATH_SIZE];
 static char gCapturesFolder[PLATFORM_PATH_SIZE];
@@ -115,6 +119,7 @@ static void Main_FindUserFiles(void) {
     }
     Main_MoveOldUserFolder(folder);
     separator = folder[strlen(folder) - 1];
+    snprintf(gUserFolder, sizeof(gUserFolder), "%s", folder);
     snprintf(gSettingsPath, sizeof(gSettingsPath), "%s%s", folder, SETTINGS_NAME);
     snprintf(gSavesFolder, sizeof(gSavesFolder), "%s%s%c", folder, SAVES_FOLDER_NAME, separator);
     snprintf(gCapturesFolder, sizeof(gCapturesFolder), "%s%s%c", folder, CAPTURES_FOLDER_NAME, separator);
@@ -130,6 +135,22 @@ static void Main_FindUserFiles(void) {
 static void Main_CheckProcessor(void) {
     if (!SDL_HasSSE42()) {
         Port_Fatal("this processor is too old: it needs SSE4.2, which processors since about 2009 have");
+    }
+}
+
+/*
+ * The window opens on the launcher (launcher.h), before there is a game to
+ * show. Started with a disc image, the port goes straight to the game, as
+ * whatever started it that way asked.
+ */
+static void Main_OpenWindow(s32 show_launcher) {
+    /* SDL shuts down whenever the port exits, which stops the controller's motors. */
+    atexit(SDL_Quit);
+    Window_Open(PRODUCT_TITLE);
+    Video_Init();
+    Input_Init();
+    if (show_launcher) {
+        Launcher_Run(gUserFolder);
     }
 }
 
@@ -169,6 +190,8 @@ int main(int argument_count, char **arguments) {
     ScreenFade_Init();
     Shadows_Init();
     Silhouette_Init();
+    Cheats_Init();
+    TargetSwitch_Init();
     MessageMotion_Init();
     TileLayers_Init();
     IslandMap_Init();
@@ -178,6 +201,7 @@ int main(int argument_count, char **arguments) {
     Crosshair_Init();
     Haze_Init();
     WorldTable_Init();
+    Main_OpenWindow(argument_count != 2);
     DiscChoice_Open(argument_count == 2 ? arguments[1] : NULL);
     Mods_Load(gModsFolder);
 
@@ -185,13 +209,8 @@ int main(int argument_count, char **arguments) {
     Boot_LoadExecutable(main_thread);
     GroundPackets_Init();
     Mods_PointFileTable();
-    /* SDL shuts down whenever the port exits, which stops the controller's motors. */
-    atexit(SDL_Quit);
-    Window_Open(PRODUCT_TITLE);
-    Video_Init();
     Gpu_Init();
     Gl_CheckForErrors();
-    Input_Init();
     Audio_Init();
     Interrupts_Init(main_thread->registers[REGISTER_GP]);
     Libetc_Init();

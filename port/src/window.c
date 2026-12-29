@@ -70,6 +70,8 @@ static const double gFpsCapIntervals[FPS_CAP_COUNT] = {
 
 static SDL_Window *gWindow;
 static void (*gDraw)(s32 width, s32 height);
+/* Whether the pointer stays shown on the whole screen (Window_KeepPointer). */
+static s32 gPointerKept;
 /* The settings the window was last made to follow. */
 static s32 gShownFullscreen;
 static s32 gShownWidescreen;
@@ -165,14 +167,35 @@ static s32 Window_WidthFor(s32 height) {
     return height * PICTURE_WIDTH / PICTURE_HEIGHT;
 }
 
-/* The mouse's pointer is only shown in a window: on the whole screen nothing uses it. */
-static void Window_SetFullscreen(s32 fullscreen) {
-    SDL_SetWindowFullscreen(gWindow, fullscreen);
-    if (fullscreen) {
+/* The mouse's pointer is only shown in a window, unless it is kept: on the whole screen the game has no use for it. */
+static void Window_ShowPointer(void) {
+    if (gSettings.fullscreen && !gPointerKept) {
         SDL_HideCursor();
     } else {
         SDL_ShowCursor();
     }
+}
+
+static void Window_SetFullscreen(s32 fullscreen) {
+    SDL_SetWindowFullscreen(gWindow, fullscreen);
+    Window_ShowPointer();
+}
+
+void Window_KeepPointer(s32 keep) {
+    gPointerKept = keep;
+    Window_ShowPointer();
+}
+
+/* SDL has the pointer in the window's own units, which a screen of high density has several pixels to. */
+s32 Window_ReadPointer(s32 *x, s32 *y) {
+    float density = SDL_GetWindowPixelDensity(gWindow);
+    float window_x;
+    float window_y;
+    SDL_MouseButtonFlags buttons = SDL_GetMouseState(&window_x, &window_y);
+
+    *x = window_x * density;
+    *y = window_y * density;
+    return (buttons & SDL_BUTTON_LMASK) != 0;
 }
 
 /* Every fps cap has vsync but an unlimited one. */

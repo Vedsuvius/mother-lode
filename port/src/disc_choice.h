@@ -12,4 +12,11 @@
  */
 void DiscChoice_Open(const char *argument);
 
+/*
+ * Asks the player for another disc image, for the settings to remember,
+ * again until it is the game's. Cancelling the dialog keeps the one they
+ * had. No image is left open.
+ */
+void DiscChoice_Change(void);
+
 #endif /* DISC_CHOICE_H */

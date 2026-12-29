@@ -856,7 +856,7 @@ static const char gImageFragmentShader[] =
 static u32 gScale = 1;
 /* The most the scale can be, for the widest texture the GPU has. */
 static u32 gMaxScale;
-/* How many samples video memory keeps of each pixel: more than 1 for multisample anti-aliasing. */
+/* How many samples the canvas and a picture keep of each pixel: more than 1 for multisample anti-aliasing. */
 static u32 gSamples = 1;
 static u32 gMaxSamples;
 static s32 gSupersampling;
@@ -865,7 +865,8 @@ static s32 gPreciseGeometry;
 static s32 gBilinearFiltering;
 static s32 gShadowsHidden;
 static s32 gSilhouette;
-static GlFramebuffer gVram; /* video memory, drawn into */
+/* Video memory, a sample a pixel and no depth: primitives are drawn into the canvas over it (gCanvas). */
+static GlFramebuffer gVram;
 /* The copy of video memory textured primitives read, transfers to RAM come from, and the window shows. */
 static GlFramebuffer gCopy;
 static GlFramebuffer gTransfer; /* pixels sent from and to RAM, at the PS1's resolution */
@@ -966,7 +967,7 @@ static KeptRectangle gPictureStarts[RENDERER_PICTURE_SLOTS];
 /* The display as it was when the window last took it (keep_display). */
 static KeptRectangle gDisplayed;
 /*
- * The picture drawn into, with video memory's samples, and, with more than
+ * The picture drawn into, with the samples asked for, and, with more than
  * one, the picture finish_picture returns, its samples averaged; with what
  * they were made for.
  */
@@ -977,8 +978,30 @@ static s32 gPictureHeight;
 static u32 gPictureScale;
 static u32 gPictureSamples;
 
+/*
+ * The canvas: the part of video memory that primitives are drawn into, the
+ * one framebuffer of it with the samples asked for, a depth and a stencil.
+ * The rest of video memory, textures for the most part, has no use for them,
+ * and at a high scale they took a few gigabytes for all of it. The canvas
+ * is seated over the drawing area of the primitives drawn last, and is ahead
+ * of video memory while it holds anything video memory has yet to be given.
+ */
+#define CANVAS_ROOM_TO_SPARE 2
+
+typedef struct Canvas {
+    GlFramebuffer framebuffer;
+    s32 room_width; /* how much of video memory it has room for, at the PS1's resolution */
+    s32 room_height;
+    s32 seated;
+    VramRect over; /* the rectangle of video memory it is seated over, at the PS1's resolution */
+    s32 ahead;
+} Canvas;
+
+static Canvas gCanvas;
+
+/* Whether what is drawn is meant for video memory, whether into the canvas or under it, rather than for a picture. */
 static s32 OpenGl_DrawingVram(void) {
-    return gTarget.framebuffer == &gVram;
+    return gTarget.framebuffer != &gPicture;
 }
 
 /* Draws into a target from now on: what is batched for the last must be drawn first. */
@@ -1243,7 +1266,15 @@ static void OpenGl_DrawBatch(const BatchState *state, GLint first, GLsizei count
     OpenGl_SetBlending(state);
     switch (state->placement) {
     case PLACED_FLAT:
+        /*
+         * A semi-transparent one leaves what drew each pixel last as it was,
+         * as what is behind it shows through: a snowstorm blended over the
+         * whole frame took every pixel from the world otherwise, and the
+         * shadows and silhouette drawn once the world is found none of it.
+         */
+        gGl.StencilOp(GL_KEEP, GL_KEEP, OpenGl_DrawnStencil(state));
         gGl.DrawArrays(GL_TRIANGLES, first, count);
+        gGl.StencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
         break;
     case PLACED_GROUND:
         OpenGl_DrawGroundBatch(state, first, count);
@@ -1289,21 +1320,6 @@ static void OpenGl_NoteBatchLater(void) {
     memcpy(&gLaterVertices[gLaterVertexCount], gBatch, gBatchLength * sizeof(gBatch[0]));
     OpenGl_NoteLater(NULL, NULL, gLaterVertexCount, gBatchLength, &gBatchState);
     gLaterVertexCount += gBatchLength;
-}
-
-/* Draws the batch, and empties it. */
-static void OpenGl_Flush(void) {
-    if (gBatchLength == 0) {
-        return;
-    }
-    gGl.BindVertexArray(gVertexArray);
-    gGl.BindBuffer(GL_ARRAY_BUFFER, gVertexBuffer);
-    gGl.BufferData(GL_ARRAY_BUFFER, gBatchLength * sizeof(gBatch[0]), gBatch, GL_STREAM_DRAW);
-    OpenGl_DrawBatch(&gBatchState, 0, gBatchLength);
-    if (OpenGl_HasLaterPart(&gBatchState)) {
-        OpenGl_NoteBatchLater();
-    }
-    gBatchLength = 0;
 }
 
 /* Tells the vertex shader the moment kept triangles are drawn at. */
@@ -1403,13 +1419,29 @@ static void OpenGl_DrawSilhouette(void) {
     OpenGl_EndWorldBatch();
 }
 
+static void OpenGl_TargetVram(void) {
+    if (gTarget.framebuffer != &gVram) {
+        OpenGl_SetTarget(&gVram, 0, 0, VRAM_WIDTH, VRAM_HEIGHT);
+    }
+}
+
+static void OpenGl_TargetCanvas(void) {
+    if (gTarget.framebuffer != &gCanvas.framebuffer) {
+        OpenGl_SetTarget(&gCanvas.framebuffer, gCanvas.over.left, gCanvas.over.top,
+                         gCanvas.over.right - gCanvas.over.left, gCanvas.over.bottom - gCanvas.over.top);
+    }
+}
+
 /*
- * Draws all that was given for the world: what the batch holds, then what
- * was noted for after it, the shadows and Mega Man's silhouette over them.
+ * Draws what was noted for once the world is drawn: the shadows, and Mega
+ * Man's silhouette over them. What was noted for video memory was drawn
+ * into the canvas, which is still seated where it was then.
  */
-static void OpenGl_FinishWorld(void) {
-    OpenGl_Flush();
+static void OpenGl_DrawLater(void) {
     if (gLaterRunCount > 0) {
+        if (OpenGl_DrawingVram()) {
+            OpenGl_TargetCanvas();
+        }
         gGl.BindFramebuffer(GL_FRAMEBUFFER, gTarget.framebuffer->framebuffer);
         gGl.Viewport(0, 0, gTarget.width * gScale, gTarget.height * gScale);
         gGl.UseProgram(gProgram);
@@ -1423,12 +1455,173 @@ static void OpenGl_FinishWorld(void) {
     gLaterVertexCount = 0;
 }
 
+/* Gives video memory what the canvas holds that it lacks, the samples of each pixel averaged. */
+static void OpenGl_SettleCanvas(void) {
+    if (!gCanvas.ahead) {
+        return;
+    }
+    OpenGl_Blit(&gCanvas.framebuffer, gScale, 0, 0, &gVram, gScale, gCanvas.over.left, gCanvas.over.top,
+                gCanvas.over.right - gCanvas.over.left, gCanvas.over.bottom - gCanvas.over.top);
+    gCanvas.ahead = FALSE;
+}
+
+/*
+ * Takes the canvas off video memory, which gets all it held: what was noted
+ * for once the world is drawn is drawn first, while its depths are there.
+ */
+static void OpenGl_LiftCanvas(void) {
+    if (!gCanvas.seated) {
+        return;
+    }
+    OpenGl_DrawLater();
+    OpenGl_SettleCanvas();
+    gCanvas.seated = FALSE;
+    OpenGl_TargetVram();
+}
+
+/* A framebuffer primitives are drawn into: with the samples asked for, a depth and a stencil. */
+static GlFramebuffer OpenGl_CreateDrawnFramebuffer(s32 width, s32 height) {
+    GlFramebuffer framebuffer;
+
+    if (gSamples > 1) {
+        framebuffer = Gl_CreateMultisampledFramebuffer(width, height, gSamples);
+    } else {
+        framebuffer = Gl_CreateFramebuffer(width, height);
+    }
+    Gl_AddDepthStencil(&framebuffer, width, height, gSamples);
+    return framebuffer;
+}
+
+/*
+ * Seats the canvas over a rectangle of video memory, holding what video
+ * memory has there, as something flat drew it: nothing of the world drawn
+ * there before hides what is drawn next. The canvas is made again for more
+ * room than it has, or for CANVAS_ROOM_TO_SPARE times less, and otherwise
+ * kept: the game's two frames take turns under it, and a drawing area
+ * squeezed for widescreen is a little narrower than the frame, but the logos
+ * the game starts with are four times the size of its frames after.
+ */
+static void OpenGl_SeatCanvas(VramRect over) {
+    s32 width = over.right - over.left;
+    s32 height = over.bottom - over.top;
+
+    OpenGl_LiftCanvas();
+    if (width > gCanvas.room_width || height > gCanvas.room_height
+        || gCanvas.room_width * gCanvas.room_height >= CANVAS_ROOM_TO_SPARE * width * height) {
+        Gl_DeleteFramebuffer(&gCanvas.framebuffer);
+        gCanvas.room_width = width;
+        gCanvas.room_height = height;
+        gCanvas.framebuffer = OpenGl_CreateDrawnFramebuffer(gCanvas.room_width * gScale, gCanvas.room_height * gScale);
+    }
+    gCanvas.over = over;
+    gCanvas.seated = TRUE;
+    OpenGl_TargetCanvas();
+    /* An image drawn gives its pixels STENCIL_FLAT, as everything but the world's primitives does. */
+    OpenGl_DrawImage(&gVram, gScale, over.left, over.top, over.left, over.top, width, height, FULL_OPACITY);
+}
+
+static s32 OpenGl_IsInside(VramRect inner, VramRect outer) {
+    return inner.left >= outer.left && inner.top >= outer.top && inner.right <= outer.right
+        && inner.bottom <= outer.bottom;
+}
+
+static s32 OpenGl_Overlap(VramRect a, VramRect b) {
+    return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+}
+
+/* A batch's drawing area, which is in scaled pixels, at the PS1's resolution: every pixel it has any of, in video memory. */
+static VramRect OpenGl_AreaInVram(const BatchState *state) {
+    s32 scale = gScale;
+    VramRect area;
+
+    area.left = MAX(state->area.left / scale, 0);
+    area.top = MAX(state->area.top / scale, 0);
+    area.right = MIN((state->area.right + scale - 1) / scale, VRAM_WIDTH);
+    area.bottom = MIN((state->area.bottom + scale - 1) / scale, VRAM_HEIGHT);
+    return area;
+}
+
+/*
+ * Has a batch meant for video memory drawn into the canvas, seated over its
+ * drawing area. The canvas stays where it is if it holds the area already,
+ * as it does a part of the frame squeezed for widescreen after the whole;
+ * it grows to hold both if the area overlaps it, the whole after a part;
+ * and it moves for an area apart from it, as the game's other frame is.
+ */
+static void OpenGl_AimBatch(const BatchState *state) {
+    VramRect area = OpenGl_AreaInVram(state);
+
+    if (!OpenGl_DrawingVram() || area.right <= area.left || area.bottom <= area.top) {
+        return;
+    }
+    if (gCanvas.seated && OpenGl_Overlap(area, gCanvas.over) && !OpenGl_IsInside(area, gCanvas.over)) {
+        area.left = MIN(area.left, gCanvas.over.left);
+        area.top = MIN(area.top, gCanvas.over.top);
+        area.right = MAX(area.right, gCanvas.over.right);
+        area.bottom = MAX(area.bottom, gCanvas.over.bottom);
+    }
+    if (!gCanvas.seated || !OpenGl_IsInside(area, gCanvas.over)) {
+        OpenGl_SeatCanvas(area);
+    }
+    OpenGl_TargetCanvas();
+    gCanvas.ahead = TRUE;
+}
+
+/*
+ * Has a fill of a rectangle of video memory, or an image drawn into it, go
+ * where that rectangle is: into the canvas if it holds all of it, as the
+ * game's clearing of its frame is, or into video memory under it, with the
+ * canvas lifted off if it holds a part.
+ */
+static void OpenGl_AimAt(s32 x, s32 y, s32 width, s32 height) {
+    VramRect rect = {x, y, x + width, y + height};
+
+    if (!OpenGl_DrawingVram()) {
+        return;
+    }
+    if (gCanvas.seated && OpenGl_IsInside(rect, gCanvas.over)) {
+        OpenGl_TargetCanvas();
+        gCanvas.ahead = TRUE;
+        return;
+    }
+    if (gCanvas.seated && OpenGl_Overlap(rect, gCanvas.over)) {
+        OpenGl_LiftCanvas();
+    }
+    OpenGl_TargetVram();
+}
+
+/* Draws the batch, and empties it. */
+static void OpenGl_Flush(void) {
+    if (gBatchLength == 0) {
+        return;
+    }
+    OpenGl_AimBatch(&gBatchState);
+    gGl.BindVertexArray(gVertexArray);
+    gGl.BindBuffer(GL_ARRAY_BUFFER, gVertexBuffer);
+    gGl.BufferData(GL_ARRAY_BUFFER, gBatchLength * sizeof(gBatch[0]), gBatch, GL_STREAM_DRAW);
+    OpenGl_DrawBatch(&gBatchState, 0, gBatchLength);
+    if (OpenGl_HasLaterPart(&gBatchState)) {
+        OpenGl_NoteBatchLater();
+    }
+    gBatchLength = 0;
+}
+
+/*
+ * Draws all that was given for the world: what the batch holds, then what
+ * was noted for after it.
+ */
+static void OpenGl_FinishWorld(void) {
+    OpenGl_Flush();
+    OpenGl_DrawLater();
+}
+
 /* Brings the copy up to date if it is out of date for a part of video memory. */
 static void OpenGl_FreshenCopy(s32 x, s32 y, s32 width, s32 height) {
     if (!OpenGl_IsStale(x, y, width, height)) {
         return;
     }
     OpenGl_Flush();
+    OpenGl_SettleCanvas();
     OpenGl_Blit(&gVram, gScale, gStale.left, gStale.top, &gCopy, gScale, gStale.left, gStale.top,
                 gStale.right - gStale.left, gStale.bottom - gStale.top);
     gStale = gNothing;
@@ -1783,11 +1976,12 @@ static void OpenGl_Fill(s32 x, s32 y, s32 width, s32 height, u16 pixel) {
 
     OpenGl_CheckInsideVram("a fill of", x, y, width, height);
     OpenGl_Flush();
+    OpenGl_AimAt(x, y, width, height);
     gGl.BindFramebuffer(GL_FRAMEBUFFER, gTarget.framebuffer->framebuffer);
     OpenGl_Scissor(scaled);
     gGl.ClearColor(OpenGl_Channel(pixel, 0), OpenGl_Channel(pixel, GREEN_SHIFT), OpenGl_Channel(pixel, BLUE_SHIFT),
                    pixel & PIXEL_MASK_BIT ? 1.0f : 0.0f);
-    /* The stencil is cleared to STENCIL_FLAT. */
+    /* The stencil, where there is one, is cleared to STENCIL_FLAT. */
     gGl.Clear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
     if (OpenGl_DrawingVram()) {
         OpenGl_MarkStale(x, y, x + width, y + height);
@@ -1800,6 +1994,7 @@ static void OpenGl_LoadImage(s32 x, s32 y, s32 width, s32 height, const u16 *pix
     gGl.BindTexture(GL_TEXTURE_2D, gTransfer.texture);
     gGl.PixelStorei(GL_UNPACK_ALIGNMENT, sizeof(pixels[0]));
     gGl.TexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height, GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, pixels);
+    OpenGl_AimAt(x, y, width, height);
     OpenGl_DrawImage(&gTransfer, 1, x, y, x, y, width, height, FULL_OPACITY);
     OpenGl_MarkStale(x, y, x + width, y + height);
 }
@@ -1823,6 +2018,7 @@ static void OpenGl_MoveImage(s32 from_x, s32 from_y, s32 width, s32 height, s32 
     OpenGl_CheckInsideVram("a move to", x, y, width, height);
     OpenGl_Flush();
     OpenGl_FreshenCopy(from_x, from_y, width, height);
+    OpenGl_AimAt(x, y, width, height);
     OpenGl_DrawImage(&gCopy, gScale, from_x, from_y, x, y, width, height, FULL_OPACITY);
     OpenGl_MarkStale(x, y, x + width, y + height);
 }
@@ -1902,17 +2098,12 @@ static void OpenGl_SetUpVertices(void) {
     }
 }
 
-/* Makes video memory at the scale, with the samples, and its copy, which has everything yet to be copied into it. */
+/* Makes video memory at the scale, and its copy, which has everything yet to be copied into it. */
 static void OpenGl_CreateVram(void) {
     s32 width = VRAM_WIDTH * gScale;
     s32 height = VRAM_HEIGHT * gScale;
 
-    if (gSamples > 1) {
-        gVram = Gl_CreateMultisampledFramebuffer(width, height, gSamples);
-    } else {
-        gVram = Gl_CreateFramebuffer(width, height);
-    }
-    Gl_AddDepthStencil(&gVram, width, height, gSamples);
+    gVram = Gl_CreateFramebuffer(width, height);
     gCopy = Gl_CreateFramebuffer(width, height);
     gGl.UseProgram(gProgram);
     gGl.Uniform1i(gScaleLocation, gScale);
@@ -1922,18 +2113,27 @@ static void OpenGl_CreateVram(void) {
     OpenGl_MarkStale(0, 0, VRAM_WIDTH, VRAM_HEIGHT);
 }
 
-/* Video memory made again at a scale and with samples, holding what it did, and its copy made again. */
+/*
+ * Video memory made again at a scale, holding what it did, with its copy,
+ * and the canvas left to be made again with the samples. The copy has all
+ * of video memory by then, so the old video memory and canvas are deleted
+ * before the new are made: the graphics card never needs room for both.
+ */
 static void OpenGl_RemakeVram(u32 scale, u32 samples) {
-    GlFramebuffer old_vram = gVram;
+    static const Canvas no_canvas = {0};
     GlFramebuffer old_copy = gCopy;
     u32 old_scale = gScale;
 
+    OpenGl_FinishWorld();
+    OpenGl_LiftCanvas();
     OpenGl_FreshenCopy(0, 0, VRAM_WIDTH, VRAM_HEIGHT);
+    Gl_DeleteFramebuffer(&gCanvas.framebuffer);
+    gCanvas = no_canvas;
+    Gl_DeleteFramebuffer(&gVram);
     gScale = scale;
     gSamples = samples;
     OpenGl_CreateVram();
     OpenGl_DrawImage(&old_copy, old_scale, 0, 0, 0, 0, VRAM_WIDTH, VRAM_HEIGHT, FULL_OPACITY);
-    Gl_DeleteFramebuffer(&old_vram);
     Gl_DeleteFramebuffer(&old_copy);
 }
 
@@ -1978,7 +2178,7 @@ void OpenGlRenderer_SetMultisampling(u32 samples) {
 /*
  * OpenGL shades each sample on its own with sample shading, for the whole
  * of every sample: a minimum fraction of 1. It does nothing for a
- * framebuffer of one sample, as video memory without multisampling is.
+ * framebuffer of one sample, as the canvas without multisampling is.
  */
 void OpenGlRenderer_SetSupersampling(s32 supersampling) {
     if (supersampling == gSupersampling) {
@@ -2084,13 +2284,10 @@ static void OpenGl_MakePicture(s32 width, s32 height) {
     Gl_DeleteFramebuffer(&gPicture);
     Gl_DeleteFramebuffer(&gPictureShown);
     gPictureShown = none;
+    gPicture = OpenGl_CreateDrawnFramebuffer(width * gScale, height * gScale);
     if (gSamples > 1) {
-        gPicture = Gl_CreateMultisampledFramebuffer(width * gScale, height * gScale, gSamples);
         gPictureShown = Gl_CreateFramebuffer(width * gScale, height * gScale);
-    } else {
-        gPicture = Gl_CreateFramebuffer(width * gScale, height * gScale);
     }
-    Gl_AddDepthStencil(&gPicture, width * gScale, height * gScale, gSamples);
     gPictureWidth = width;
     gPictureHeight = height;
     gPictureScale = gScale;
@@ -2118,7 +2315,7 @@ static GpuFrame OpenGl_FinishPicture(void) {
     GpuFrame picture;
 
     OpenGl_FinishWorld();
-    OpenGl_SetTarget(&gVram, 0, 0, VRAM_WIDTH, VRAM_HEIGHT);
+    OpenGl_TargetVram();
     if (gPictureSamples > 1) {
         OpenGl_Blit(&gPicture, gPictureScale, 0, 0, &gPictureShown, gPictureScale, 0, 0, gPictureWidth,
                     gPictureHeight);

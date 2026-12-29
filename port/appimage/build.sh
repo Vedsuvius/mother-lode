@@ -1,6 +1,8 @@
 #!/bin/sh
 # Builds the AppImage inside the container (see the Dockerfile), into /output.
 # SDL is linked into the program, so that a player needn't install it.
+# With DEVELOPMENT set, the program is a development build (see the Makefile).
+# CC is the compiler the Dockerfile installed.
 set -eu
 
 APPIMAGETOOL_VERSION=1.9.1
@@ -20,6 +22,7 @@ NAME=$(makefile_value NAME)
 VERSION=$(makefile_value VERSION)
 SDL_VERSION=$(makefile_value SDL_VERSION)
 CHDR_COMMIT=$(makefile_value CHDR_COMMIT)
+RELEASE=$NAME-$VERSION${DEVELOPMENT:+-development}-x86_64
 
 build_sdl() {
     curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-$SDL_VERSION/SDL3-$SDL_VERSION.tar.gz" |
@@ -33,7 +36,7 @@ build_sdl() {
 
 build_port() {
     export PKG_CONFIG_PATH="$SDL_PREFIX/lib/pkgconfig"
-    make -j"$(nproc)" -C port linux BUILD="$BUILD" \
+    make -j"$(nproc)" -C port linux BUILD="$BUILD" ${DEVELOPMENT:+DEVELOPMENT=1} LINUX_CC="$CC" \
         LINUX_CFLAGS="$(pkg-config --cflags sdl3)" \
         LINUX_LDLIBS="$(pkg-config --static --libs sdl3) -lm"
 }
@@ -68,7 +71,7 @@ pack_app_image() {
     chmod +x /tmp/appimagetool
     mkdir -p /output
     ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool --runtime-file /tmp/runtime \
-        "$APP_DIR" "/output/$NAME-$VERSION-x86_64.AppImage"
+        "$APP_DIR" "/output/$RELEASE.AppImage"
 }
 
 build_sdl

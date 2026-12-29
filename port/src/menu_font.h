@@ -24,8 +24,19 @@ typedef struct MenuGlyph {
 s32 MenuFont_Width(const char *text);
 s32 MenuFont_WidthOf(const char *text, u32 length);
 
-/* Draws text in the renderer's draw colour, from the top left of its line. */
+/* How many of text's characters, from its start, fit in `width` of the font's pixels. */
+u32 MenuFont_FittingLength(const char *text, s32 width);
+
+/*
+ * How many of text's characters go on a line `width` wide, for text
+ * written over several: as many whole words as fit, or of a word longer
+ * than the line, as much as fits.
+ */
+u32 MenuFont_LineLength(const char *text, s32 width);
+
+/* Draws text, or the first `length` characters of it, in the renderer's draw colour, from the top left of its line. */
 void MenuFont_Draw(SDL_Renderer *renderer, s32 x, s32 y, const char *text);
+void MenuFont_DrawLength(SDL_Renderer *renderer, s32 x, s32 y, const char *text, u32 length);
 
 /*
  * A label: a line of text on a dark backing that keeps it readable over the

@@ -11,6 +11,15 @@ void Window_Open(const char *title);
 
 void Window_SizeInPixels(s32 *width, s32 *height);
 
+/*
+ * Keeps the mouse's pointer shown even on the whole screen, where the game
+ * hides it, for a screen it is used on (launcher.h), or stops keeping it.
+ */
+void Window_KeepPointer(s32 keep);
+
+/* Where the pointer is, in the window's pixels from its top left. Returns whether the mouse's left button is held. */
+s32 Window_ReadPointer(s32 *x, s32 *y);
+
 /* How many times a second the monitor the window is on refreshes, as SDL has it, or 60 if SDL can't say. */
 double Window_RefreshRate(void);
 

@@ -43,11 +43,34 @@ s32 MenuFont_Width(const char *text) {
     return MenuFont_WidthOf(text, strlen(text));
 }
 
-void MenuFont_Draw(SDL_Renderer *renderer, s32 x, s32 y, const char *text) {
-    SDL_FPoint pixels[GLYPH_PIXELS_MOST];
+u32 MenuFont_FittingLength(const char *text, s32 width) {
+    u32 length = strlen(text);
 
-    for (; *text != '\0'; text++) {
-        const MenuGlyph *glyph = MenuFont_Glyph(*text);
+    while (length > 0 && MenuFont_WidthOf(text, length) > width) {
+        length--;
+    }
+    return length;
+}
+
+u32 MenuFont_LineLength(const char *text, s32 width) {
+    u32 fits = MenuFont_FittingLength(text, width);
+    u32 length = fits;
+
+    if (text[fits] == '\0') {
+        return fits;
+    }
+    while (length > 0 && text[length] != ' ') {
+        length--;
+    }
+    return length > 0 ? length : fits;
+}
+
+void MenuFont_DrawLength(SDL_Renderer *renderer, s32 x, s32 y, const char *text, u32 length) {
+    SDL_FPoint pixels[GLYPH_PIXELS_MOST];
+    u32 i;
+
+    for (i = 0; i < length && text[i] != '\0'; i++) {
+        const MenuGlyph *glyph = MenuFont_Glyph(text[i]);
         s32 count = 0;
         s32 row;
         s32 column;
@@ -64,6 +87,10 @@ void MenuFont_Draw(SDL_Renderer *renderer, s32 x, s32 y, const char *text) {
         SDL_RenderPoints(renderer, pixels, count);
         x += glyph->advance;
     }
+}
+
+void MenuFont_Draw(SDL_Renderer *renderer, s32 x, s32 y, const char *text) {
+    MenuFont_DrawLength(renderer, x, y, text, strlen(text));
 }
 
 SDL_Surface *MenuFont_Label(const char *text) {

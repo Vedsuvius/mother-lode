@@ -95,6 +95,7 @@ static void Settings_SetDefaults(void) {
     gSettings.fps_cap = FPS_CAP_DISPLAY;
     gSettings.show_fps = FALSE;
     gSettings.fullscreen = gSteamDeck;
+    gSettings.check_for_updates = TRUE;
     gSettings.control_scheme = SCHEME_KEYBOARD_AND_MOUSE;
     Settings_SetSchemeDefaults();
     Controls_SetControllerDefaults(gSettings.bindings);
@@ -336,6 +337,8 @@ static void Settings_Set(const char *name, const char *value, u32 line_number) {
         valid = Settings_ParseYesNo(value, &gSettings.show_fps);
     } else if (strcmp(name, "fullscreen") == 0) {
         valid = Settings_ParseYesNo(value, &gSettings.fullscreen);
+    } else if (strcmp(name, "check_for_updates") == 0) {
+        valid = Settings_ParseYesNo(value, &gSettings.check_for_updates);
     } else {
         Port_Fatal("%s, line %u: there is no setting %s", gPath, line_number, name);
     }
@@ -520,6 +523,10 @@ void Settings_Save(void) {
     fprintf(file, "show_fps = %s\n\n", gSettings.show_fps ? "yes" : "no");
     fputs("# Whether to fill the screen, yes or no.\n", file);
     fprintf(file, "fullscreen = %s\n\n", gSettings.fullscreen ? "yes" : "no");
+    fputs("# Whether to ask github.com for the latest version each time the port starts, for its first screen to\n",
+          file);
+    fputs("# offer, yes or no.\n", file);
+    fprintf(file, "check_for_updates = %s\n\n", gSettings.check_for_updates ? "yes" : "no");
     Settings_SaveControls(file);
     fclose(file);
 }

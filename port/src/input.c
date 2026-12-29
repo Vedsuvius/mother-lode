@@ -14,6 +14,7 @@
 #include "player_input.h"
 #include "port.h"
 #include "settings.h"
+#include "target_switch.h"
 
 /* An SDL stick axis is 16 bits signed, down and right positive; a PS1 one 8 bits unsigned, 128 at rest. */
 #define SDL_STICK_MAX 32767.0f
@@ -361,6 +362,7 @@ static void Input_ReadRightStick(float *x, float *y) {
     if (gGamepad != NULL) {
         Input_ReadStick(SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, x, y);
     }
+    TargetSwitch_NoteStick(*x);
     gMouseMotionX += mouse_x;
     gMouseMotionY += mouse_y;
     gMousePushesRightStick = gMouseMotionX != 0.0f || gMouseMotionY != 0.0f;

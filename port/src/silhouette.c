@@ -1,5 +1,6 @@
 #include "silhouette.h"
 
+#include "camera.h"
 #include "display.h"
 #include "memory.h"
 #include "scratchpad.h"
@@ -26,6 +27,7 @@ static const u32 gNearerTests[NEARER_TESTS] = {0x8003071C, 0x80033EBC, 0x80035FC
 
 static const s8 *gGameRoomChangeAsked;
 static const Fade *gGameFade;
+static const Camera *gGameCamera;
 
 /* The game's instructions at the tests, read from it the first time, to put back. */
 static u32 gOriginals[NEARER_TESTS];
@@ -37,6 +39,7 @@ static const u32 *gPacketsEnd[DISPLAY_BUFFERS];
 void Silhouette_Init(void) {
     gGameRoomChangeAsked = Memory_HostAddress(ROOM_CHANGE_ASKED);
     gGameFade = Memory_HostAddress(Symbols_AddressOf("gFade"));
+    gGameCamera = Memory_HostAddress(Symbols_AddressOf("gCamera"));
 }
 
 /* Written every frame, as model_detail.c's are. */
@@ -60,16 +63,18 @@ void Silhouette_StartPlayer(void) {
 }
 
 /*
- * Whether Mega Man is leaving a room or arriving in one: through a door he
- * is meant to go out of sight, and his shape showing on it as the picture
- * fades looked odd to the owner.
+ * Whether the game is showing a scene rather than being played: a
+ * cutscene, where the game's code has the camera, or Mega Man leaving a
+ * room or arriving in one. There he is meant to go out of sight, through a
+ * door or behind what a scene puts in front of him, and his shape showing
+ * on it looked odd to the owner.
  */
-static s32 Silhouette_RoomIsChanging(void) {
-    return *gGameRoomChangeAsked != 0 || gGameFade->direction != FADE_IDLE;
+static s32 Silhouette_SceneIsShown(void) {
+    return gGameCamera->mode != CAMERA_FOLLOW || *gGameRoomChangeAsked != 0 || gGameFade->direction != FADE_IDLE;
 }
 
 void Silhouette_EndPlayer(void) {
-    if (Silhouette_RoomIsChanging()) {
+    if (Silhouette_SceneIsShown()) {
         return; /* none of the packets are held as his: the ground hides him */
     }
     gPacketsEnd[gBufferIndex] = gNextPrimitive;

@@ -6,6 +6,8 @@
 #   make -C port DEVELOPMENT=1    build either or both for development, in port/build/development
 #   make -C port release          build port/build/motherlode-<version>-windows.zip, to give to players,
 #                                 with libusb's source beside it
+#   make -C port checksums        write port/build/SHA256SUMS, for the release's page, once the zip and the
+#                                 AppImage are both built
 #   make -C port test             build and run the recompiler's test, for Linux and for Windows
 #   make -C port clean
 #
@@ -20,7 +22,7 @@ PYTHON := python3
 # the folder the player's files are kept in.
 TITLE   := Mother Lode
 NAME    := motherlode
-VERSION := 0.2.3
+VERSION := 0.3.0
 
 # A development build also has the software renderer, and F2 to switch to
 # it, to compare the two, and its window's title says how the GPU is
@@ -160,7 +162,13 @@ RELEASE_LICENSES := $(NAME).txt=../LICENSE \
                     miniz.txt=release/licenses/miniz.txt \
                     PixelOperator.txt=fonts/PixelOperator-LICENSE.txt
 
-.PHONY: all windows linux release test clean
+# The checksums of the release for each platform, which go on the release's
+# page with them: a port updating itself checks its download against them
+# (src/update.c). The AppImage is the one Docker builds.
+RELEASE_APPIMAGE  := $(BUILD)/$(NAME)-$(VERSION)-x86_64.AppImage
+RELEASE_CHECKSUMS := $(BUILD)/SHA256SUMS
+
+.PHONY: all windows linux release checksums test clean
 .DELETE_ON_ERROR:
 
 all: windows linux
@@ -170,6 +178,8 @@ windows: $(BUILD)/windows/$(NAME).exe $(BUILD)/windows/SDL3.dll $(BUILD)/windows
 linux: $(BUILD)/linux/$(NAME)
 
 release: $(RELEASE_ZIP) $(RELEASE_LIBUSB_SOURCE)
+
+checksums: $(RELEASE_CHECKSUMS)
 
 test: $(LINUX_TEST) $(WINDOWS_TEST)
 	$(LINUX_TEST)
@@ -192,6 +202,10 @@ $(RELEASE_ZIP): $(RELEASE_PROGRAM) release/README.txt ../LICENSE $(wildcard rele
 
 $(RELEASE_LIBUSB_SOURCE): $(LIBUSB_ARCHIVE)
 	cp $< $@
+
+# The files are named without their folder, as they are on the release's page.
+$(RELEASE_CHECKSUMS): $(RELEASE_ZIP) $(RELEASE_APPIMAGE)
+	cd $(BUILD) && sha256sum $(notdir $^) > $(@F)
 
 $(PRODUCT_HEADER): Makefile
 	@mkdir -p $(@D)

@@ -31,6 +31,14 @@ systems and the Steam Deck. With Docker, from the repository's root:
 
     docker build -f port/appimage/Dockerfile --target output --output port/build .
 
+With both built,
+
+    make -C port checksums
+
+writes `port/build/SHA256SUMS`. Attach it to the release as well: a port
+updating itself checks its download against it, and won't install a
+release that has none.
+
 The title and version are set at the top of `port/Makefile`.
 
 ## The icon
