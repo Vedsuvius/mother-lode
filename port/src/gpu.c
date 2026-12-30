@@ -24,6 +24,14 @@
 #define COMMAND_NOP 0x00
 #define COMMAND_CLEAR_CACHE 0x01
 #define COMMAND_FILL 0x02
+/*
+ * Commands a PS1's GPU does nothing for, as for COMMAND_NOP. The game sends
+ * one in the scene after the credits: a draw mode's packet there says it
+ * is two words long and holds one, so the tag of the packet after it, four
+ * words long, goes to the GPU as command 0x04.
+ */
+#define COMMAND_NOTHING_FIRST 0x04
+#define COMMAND_NOTHING_LAST 0x1E
 #define COMMAND_POLYGONS_START 0x20
 #define COMMAND_LINES_START 0x40
 #define COMMAND_RECTANGLES_START 0x60
@@ -570,6 +578,50 @@ static void Gpu_SetTexturePage(u32 page) {
     gDraw.draw_mode = (gDraw.draw_mode & ~TEXTURE_PAGE_BITS) | (page & TEXTURE_PAGE_BITS);
 }
 
+/* Which of a polygon's vertices the GTE projected is nearest vertex `from` on the screen, or -1 if it projected none. */
+static s32 Gpu_NearestProjected(const GpuPolygon *polygon, u32 from) {
+    s32 nearest = -1;
+    s32 nearest_distance = 0;
+    u32 i;
+
+    for (i = 0; i < polygon->vertex_count; i++) {
+        s32 across = polygon->vertices[i].x - polygon->vertices[from].x;
+        s32 down = polygon->vertices[i].y - polygon->vertices[from].y;
+        s32 distance = across * across + down * down;
+
+        if (polygon->vertices[i].projected && (nearest < 0 || distance < nearest_distance)) {
+            nearest = i;
+            nearest_distance = distance;
+        }
+    }
+    return nearest;
+}
+
+/*
+ * A vertex the game placed itself, which the port knows nothing of, in a
+ * polygon with vertices the GTE projected, moves between frames as the
+ * nearest of those on the screen does. The Blade Arm's blade is quads
+ * about three projected points along it, each with a corner a few pixels
+ * to the side of one point and another to the side of the next. Going as
+ * its triangle's projected corners do on average (interpolation.h), such a
+ * corner went one way with one triangle and another with the next, and
+ * the blade came apart at its middle between the game's frames.
+ */
+static void Gpu_FollowNearestProjected(GpuPolygon *polygon, const u32 *start, const u32 position_at[4]) {
+    u32 i;
+
+    for (i = 0; i < polygon->vertex_count; i++) {
+        s32 nearest = Gpu_NearestProjected(polygon, i);
+        const PreciseVertex *point;
+
+        if (polygon->vertices[i].projected || polygon->motions[i].known || nearest < 0) {
+            continue;
+        }
+        point = Precision_InMemory(start + position_at[nearest]);
+        polygon->motions[i] = Interpolation_MotionAbout(point, Gpu_FromExactCamera(point), 0, 0);
+    }
+}
+
 /*
  * A polygon: the command and first colour, then for each vertex its
  * position and, if textured, its texel; the first texel word carries the
@@ -616,6 +668,7 @@ static void Gpu_RunPolygon(const u32 *words) {
         }
     }
 
+    Gpu_FollowNearestProjected(&polygon, start, position_at);
     polygon.color_changes = ScreenMotion_ColorBefore(start, &polygon.color_before);
     polygon.texels_scrolled = (command & PRIMITIVE_TEXTURED)
                            && TexelScroll_Before(start, position_at, texel_at, polygon.vertex_count,
@@ -866,6 +919,8 @@ static void Gpu_RunCommand(const u32 *words, u32 length) {
                       words[2] & 0xFFFF, words[2] >> 16);
     } else if (command >= COMMAND_LOAD_IMAGE_START && command < COMMAND_DRAW_MODE) {
         Port_Fatal("GPU command 0x%08X: image transfers in command lists aren't in the port", words[0]);
+    } else if (command >= COMMAND_NOTHING_FIRST && command <= COMMAND_NOTHING_LAST) {
+        return;
     } else {
         switch (command) {
         case COMMAND_NOP:

@@ -26,7 +26,7 @@ typedef struct {
 
 /*
  * What each draws is read from its code: only the burst of 16 spikes that
- * 16 overlays share has been seen drawing.
+ * 16 overlays share and the Blade Arm's trail have been seen drawing.
  */
 static const OrderedDrawer gOrderedDrawers[] = {
     /* A fan of lines that droop: the game's own module. */
@@ -39,6 +39,12 @@ static const OrderedDrawer gOrderedDrawers[] = {
     {{16, 0x1E98FA40}, DRAWS_FIRST_ARGUMENT, {0x8010AB94}},
     /* A cone of 8 bands of 16 quads: PL00R07. */
     {{16, 0x3D6216AB}, DRAWS_FIRST_ARGUMENT, {0x8010A438}},
+    /*
+     * The trail behind the Blade Arm's blade: PL00R0A. It is drawn through the blade's last 8 places,
+     * newest first, so a point is known by how far back along the trail it is, not by where in the
+     * world it was: between frames the whole trail sweeps on to its next shape.
+     */
+    {{16, 0xC664DA06}, DRAWS_SECOND_ARGUMENT, {0x8010A7B0}},
     /* A sphere of 8 bands of 16 quads about Mega Man: PL00R09. */
     {{16, 0xBD8B6A3B}, DRAWS_SECOND_ARGUMENT, {0x8010A1DC}},
     /* A dome of 2 bands of 16 quads, growing: PL00R09. */

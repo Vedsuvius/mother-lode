@@ -23,6 +23,9 @@
  * the ring until it is full and the archive reader empties it again, for
  * as long of the frame as fast_loading.c allows.
  *
+ * With or without the setting, the drive holds a read's first sector until
+ * the archive reader has seen the read start (fast_loading.c).
+ *
  * Loading an area, the game fades the music out over two seconds as the
  * files start to load, and waits for that, the files, and the fade of the
  * screen to black before the load, which often takes as long. With

@@ -16,6 +16,8 @@
 #include "symbols.h"
 
 /* Disc_ReadArchive's step that empties the ring as sectors arrive, until the archive's end. */
+/* Its step before, which waits to see that the read has started: sectors go to the ring. */
+#define READ_ARCHIVE_STEP_STARTING 2
 #define READ_ARCHIVE_STEP_READING 3
 
 /*
@@ -68,11 +70,35 @@ static const u8 *gGameSectorFull;
 static const u32 *gGameSectorWriteIndex;
 
 /*
- * Whether the game can take a sector: always, but while sectors go to the
- * ring (the ready system runs Disc_SectorCallback) and its next place
- * still holds one.
+ * Whether the archive reader has yet to see that its read started. It
+ * waits for sectors to be going to the ring, and takes anything else for
+ * the read not having started: with the last sector, they stop going. A
+ * PS1's drive takes longer to seek than a frame lasts, so the reader
+ * always sees it; the port's drive has the first sector in 1/150 of a
+ * second, and an archive of two sectors had all arrived before the reader
+ * looked. It then waited for a read that was over, gave up after 150
+ * frames and tried again, the same way, for ever: skipping the cutscene
+ * after the last boss loads such an archive, and the game stayed on the
+ * white screen.
+ */
+static s32 FastLoading_AwaitsReadStart(void) {
+    return gGameDisc->command == DISC_READ_ARCHIVE && gGameDisc->step == READ_ARCHIVE_STEP_STARTING
+        && gGameDisc->ready_system == READY_SYSTEM_RUNNING;
+}
+
+/*
+ * Whether the game can take a sector. Never before the archive reader has
+ * seen its read start. With fast loading, not while sectors go to the ring
+ * (the ready system runs Disc_SectorCallback) and its next place still
+ * holds one, either.
  */
 static s32 FastLoading_GameCanTake(void) {
+    if (FastLoading_AwaitsReadStart()) {
+        return FALSE;
+    }
+    if (!gSettings.fast_loading) {
+        return TRUE;
+    }
     return gGameDisc->ready_system != READY_SYSTEM_RUNNING || !gGameSectorFull[*gGameSectorWriteIndex];
 }
 
@@ -104,7 +130,7 @@ static void FastLoading_UpdateDisc(void) {
     double start = GameClock_Seconds();
 
     Bridge_CallReplaced(gUpdateAddress);
-    CdDrive_SetDataGate(gSettings.fast_loading ? FastLoading_GameCanTake : NULL);
+    CdDrive_SetDataGate(FastLoading_GameCanTake);
     if (!gSettings.fast_loading) {
         return;
     }

@@ -37,10 +37,9 @@ void CdDrive_ReadSector(void *destination, u32 size);
 void CdDrive_LbaToPosition(u32 lba, u8 *position);
 
 /*
- * For fast loading (fast_loading.h): while the drive reads data, every
- * sector for the CPU, it reads a sector only when `game_can_take` says the
- * game has room for it, and waits otherwise; with NULL it reads at its own
- * pace whatever.
+ * While the drive reads data, every sector for the CPU, it reads a sector
+ * only when `game_can_take` says the game is ready for it, and waits
+ * otherwise (fast_loading.h); with NULL it reads at its own pace whatever.
  */
 void CdDrive_SetDataGate(s32 (*game_can_take)(void));
 

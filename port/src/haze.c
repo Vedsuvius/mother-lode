@@ -2,7 +2,9 @@
 
 #include <stdint.h>
 
+#include "bridge.h"
 #include "memory.h"
+#include "native.h"
 #include "scratchpad.h"
 
 /*
@@ -28,10 +30,11 @@ static s32 *gUnhazed;
  */
 static s32 *gRoomLevels;
 
-void Haze_Init(void) {
-    gUnhazed = Memory_TakePortMemory(LEVELS_MOST * sizeof(s32));
-    gRoomLevels = Memory_TakePortMemory(LEVELS_MOST * sizeof(s32));
-}
+/* Whether far things are hazed, as Haze_Set was last told. */
+static s32 gHaze = TRUE;
+
+/* The game's routine that sets up a part of an area, its table of haze levels with it. */
+#define SET_UP_AREA_PART 0x8002680C
 
 static void Haze_TakeRoomTable(const s32 *room_table) {
     u32 i;
@@ -49,6 +52,8 @@ static void Haze_TakeRoomTable(const s32 *room_table) {
 void Haze_Set(s32 haze) {
     s32 hazes_here = haze || (D_1F80009B & GROUND_FOGGED);
 
+    gHaze = haze;
+
     if (D_1F8000A8 != gUnhazed && D_1F8000A8 != gRoomLevels) {
         if (!Memory_IsRam((uintptr_t)D_1F8000A8)) {
             return;
@@ -56,4 +61,23 @@ void Haze_Set(s32 haze) {
         Haze_TakeRoomTable(D_1F8000A8);
     }
     D_1F8000A8 = hazes_here ? gRoomLevels : gUnhazed;
+}
+
+/*
+ * The game sets up a part of an area and draws it in the same frame: the
+ * port's table goes back at once. On the train across Calinca's tundra the
+ * game sets one up each time the ground starts over, and left to the next
+ * vblank, the whole of the ground was hazed for a frame each time.
+ */
+static u32 Haze_SetUpAreaPart(void) {
+    u32 result = Bridge_CallReplaced(SET_UP_AREA_PART);
+
+    Haze_Set(gHaze);
+    return result;
+}
+
+void Haze_Init(void) {
+    gUnhazed = Memory_TakePortMemory(LEVELS_MOST * sizeof(s32));
+    gRoomLevels = Memory_TakePortMemory(LEVELS_MOST * sizeof(s32));
+    Native_Register(SET_UP_AREA_PART, NATIVE_FUNCTION(Haze_SetUpAreaPart));
 }

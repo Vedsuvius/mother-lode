@@ -17,7 +17,7 @@ void Haze_Init(void);
 /*
  * Whether, from now on, far things are hazed as the game has them, or drawn
  * at level 0 however far off. Called each frame, as the game sets the table
- * when it sets up a room.
+ * when it sets up a room; the port also sees to it as the game does.
  */
 void Haze_Set(s32 haze);
 

@@ -6,6 +6,7 @@
 
 #include "audio.h"
 #include "banner.h"
+#include "beams.h"
 #include "boot.h"
 #include "bridge.h"
 #include "button_glyphs.h"
@@ -192,6 +193,7 @@ int main(int argument_count, char **arguments) {
     GlowStrands_Init();
     Wisps_Init();
     ScreenTrails_Init();
+    Beams_Init();
     OrderedDrawers_Init();
     ScreenFade_Init();
     Shadows_Init();
