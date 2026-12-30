@@ -87,7 +87,7 @@ Windows and `~/.local/share/motherlode` on Linux.
 
 ## Known issues
 
-This is an early release and has not been tested in a 100% completion runthrough. Small visual glitches remain, mostly where the increased resolution or framerates take effect, in addition to some possible control related issues.
+The game has been played start to finish on this port, though not yet with 100% completion. Small visual glitches remain, mostly where the increased resolution or framerates take effect, in addition to some possible control related issues.
 
 - Some effects may still jitter at high FPS
 - Some cases where the screen squishes while opening the menu for a couple frames
