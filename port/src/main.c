@@ -39,6 +39,7 @@
 #include "mods.h"
 #include "mouse_look.h"
 #include "options_screen.h"
+#include "ordered_drawers.h"
 #include "part_motion.h"
 #include "pickups.h"
 #include "quit.h"
@@ -49,6 +50,7 @@
 #include "psyq/replacements.h"
 #include "saves.h"
 #include "screen_fade.h"
+#include "screen_trails.h"
 #include "settings.h"
 #include "shadows.h"
 #include "silhouette.h"
@@ -57,6 +59,7 @@
 #include "tile_layers.h"
 #include "video.h"
 #include "widescreen.h"
+#include "wisps.h"
 #include "window.h"
 #include "world_table.h"
 
@@ -187,6 +190,9 @@ int main(int argument_count, char **arguments) {
     Effects_Init();
     CloudRings_Init();
     GlowStrands_Init();
+    Wisps_Init();
+    ScreenTrails_Init();
+    OrderedDrawers_Init();
     ScreenFade_Init();
     Shadows_Init();
     Silhouette_Init();

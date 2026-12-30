@@ -45,7 +45,9 @@ typedef struct {
 /*
  * As Native_Register, for a function of an overlay: overlays are loaded at
  * the same addresses, so the native function is called in place of the
- * code at `address` only while the code there starts as `code` says.
+ * code at `address` only while the code there starts as `code` says. One
+ * native function may be registered at an address more than once, for
+ * overlays that each have a function it replaces there.
  */
 void Native_RegisterInOverlay(u32 address, NativeFunction function, OverlayCode code);
 

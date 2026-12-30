@@ -979,6 +979,18 @@ static u32 gPictureScale;
 static u32 gPictureSamples;
 
 /*
+ * The part of video memory whose copy holds the picture's pixels rather
+ * than its own, for the picture's primitives that read them as texels
+ * (OpenGl_ReadPicture): all the picture is of or none, and out of date once
+ * the picture is finished. And the rows of video memory the picture was
+ * drawn into since the copy was given them, where the copy is behind the
+ * picture: by row, as a wavering picture's strips are drawn from two rows
+ * far apart in turn.
+ */
+static VramRect gPictureRead;
+static u8 gPictureRowsDrawn[VRAM_HEIGHT];
+
+/*
  * The canvas: the part of video memory that primitives are drawn into, the
  * one framebuffer of it with the samples asked for, a depth and a stencil.
  * The rest of video memory, textures for the most part, has no use for them,
@@ -1772,6 +1784,93 @@ static u32 OpenGl_PrimitiveStates(const GpuStyle *style, Placement placement, Ba
 }
 
 /*
+ * The part of video memory a primitive's vertices read 15-bit texels from:
+ * the whole texels between the least and the most of them, the most
+ * exclusive, each way, and at least one. A strip one row high reads that
+ * row and no part of the next.
+ */
+static VramRect OpenGl_TexelsRead(const OpenGlVertex *vertices, u32 count, const GpuStyle *style) {
+    float left = vertices[0].u;
+    float top = vertices[0].v;
+    float right = vertices[0].u;
+    float bottom = vertices[0].v;
+    VramRect read;
+    u32 i;
+
+    for (i = 1; i < count; i++) {
+        left = MIN(left, vertices[i].u);
+        top = MIN(top, vertices[i].v);
+        right = MAX(right, vertices[i].u);
+        bottom = MAX(bottom, vertices[i].v);
+    }
+    read.left = style->page_x + (s32)floorf(left);
+    read.top = style->page_y + (s32)floorf(top);
+    read.right = style->page_x + MAX((s32)ceilf(right), (s32)floorf(left) + 1);
+    read.bottom = style->page_y + MAX((s32)ceilf(bottom), (s32)floorf(top) + 1);
+    return read;
+}
+
+/* Notes the rows a primitive is drawn into the picture over, where the copy of the picture's pixels is behind now. */
+static void OpenGl_NotePictureDrawn(const OpenGlVertex *vertices, u32 count) {
+    GpuBounds bounds = OpenGl_Bounds(vertices, count);
+    s32 top = MAX(bounds.top, 0);
+    s32 bottom = MIN(MAX(bounds.bottom, bounds.top + 1), VRAM_HEIGHT);
+
+    if (bottom > top) {
+        memset(&gPictureRowsDrawn[top], TRUE, bottom - top);
+    }
+}
+
+/* Whether the picture was drawn into, in any of the rows of video memory from `top` to before `bottom`. */
+static s32 OpenGl_PictureDrawnIn(s32 top, s32 bottom) {
+    s32 row;
+
+    for (row = MAX(top, 0); row < MIN(bottom, VRAM_HEIGHT); row++) {
+        if (gPictureRowsDrawn[row]) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/*
+ * A primitive drawn into a picture reads its texels from the picture
+ * itself, as drawn so far, if they are in the part of video memory the
+ * picture is of: the game drew it from the frame it was drawing, as the
+ * strips of a hot desert's wavering picture are. The copy is given the
+ * picture's pixels, after the batch has drawn all it holds into the
+ * picture; video memory's own come back once the picture is finished. Only
+ * for pixels read as they are, 15-bit texels, which is all a picture can
+ * be read as.
+ *
+ * The copy is given all of the picture at once, and again only for a
+ * primitive that reads rows the picture was drawn into since. The 480
+ * strips of a wavering picture each read their own row and draw over it,
+ * so they share one copy and one batch: given a copy each, a picture took
+ * 40 times as long to draw.
+ */
+static void OpenGl_ReadPicture(const OpenGlVertex *vertices, u32 count, const GpuStyle *style) {
+    VramRect picture = {gTarget.left, gTarget.top, gTarget.left + gTarget.width, gTarget.top + gTarget.height};
+    VramRect read;
+
+    if (style->texture_depth != DEPTH_15_BIT) {
+        return;
+    }
+    read = OpenGl_TexelsRead(vertices, count, style);
+    if (!OpenGl_Overlap(read, picture)) {
+        return;
+    }
+    if (OpenGl_Overlap(gPictureRead, picture) && !OpenGl_PictureDrawnIn(read.top, read.bottom)) {
+        return;
+    }
+    OpenGl_Flush();
+    OpenGl_Blit(&gPicture, gPictureScale, 0, 0, &gCopy, gScale, picture.left, picture.top, gTarget.width,
+                gTarget.height);
+    gPictureRead = picture;
+    memset(gPictureRowsDrawn, FALSE, sizeof(gPictureRowsDrawn));
+}
+
+/*
  * Draws a primitive's triangles, placed as asked. A picture's are no part
  * of video memory, which the copy is of.
  */
@@ -1787,10 +1886,14 @@ static void OpenGl_DrawPrimitive(const OpenGlVertex *vertices, u32 count, const 
     if (style->textured) {
         OpenGl_FreshenTexture(style);
     }
+    if (style->textured && !OpenGl_DrawingVram()) {
+        OpenGl_ReadPicture(vertices, count, style);
+    }
     for (i = 0; i < state_count; i++) {
         OpenGl_Add(vertices, count, states[i]);
     }
     if (!OpenGl_DrawingVram()) {
+        OpenGl_NotePictureDrawn(vertices, count);
         return;
     }
     bounds = OpenGl_Bounds(vertices, count);
@@ -2303,6 +2406,7 @@ static void OpenGl_StartPicture(u32 slot) {
     OpenGl_SetTarget(&gPicture, start->x, start->y, start->width, start->height);
     OpenGl_DrawImage(&start->framebuffer, start->scale, 0, 0, start->x, start->y, start->width, start->height,
                      FULL_OPACITY);
+    gPictureRead = gNothing;
 }
 
 static void OpenGl_DissolvePicture(double fraction) {
@@ -2316,6 +2420,8 @@ static GpuFrame OpenGl_FinishPicture(void) {
 
     OpenGl_FinishWorld();
     OpenGl_TargetVram();
+    OpenGl_MarkStale(gPictureRead.left, gPictureRead.top, gPictureRead.right, gPictureRead.bottom);
+    gPictureRead = gNothing;
     if (gPictureSamples > 1) {
         OpenGl_Blit(&gPicture, gPictureScale, 0, 0, &gPictureShown, gPictureScale, 0, 0, gPictureWidth,
                     gPictureHeight);

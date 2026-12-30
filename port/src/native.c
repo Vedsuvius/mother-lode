@@ -17,8 +17,8 @@ typedef struct {
     OverlayCode code;
 } OverlayFunction;
 
-/* Room for the overlays' functions the port runs natively, more than 32 with the island map's. */
-#define OVERLAY_FUNCTIONS_MAX 64
+/* Room for the overlays' functions the port runs natively, more than 64 with the effects' drawers. */
+#define OVERLAY_FUNCTIONS_MAX 128
 
 static NativeFunction gNativeFunctions[NATIVE_FUNCTION_COUNT];
 static OverlayFunction gOverlayFunctions[OVERLAY_FUNCTIONS_MAX];
@@ -62,18 +62,28 @@ s32 Native_CodeIsInPlace(u32 address, OverlayCode code) {
     return checksum == code.checksum;
 }
 
-/* Whether the code at `address` is what its native function replaces: an overlay's only while that overlay is there. */
+/*
+ * Whether the code at `address` is what its native function replaces: an
+ * overlay's only while that overlay is there. One native function may
+ * replace functions of several overlays at the same address, which start
+ * differently, and is in place while any of them is there.
+ */
 static s32 Native_IsInPlace(u32 address) {
+    s32 is_in_overlay = FALSE;
     u32 i;
 
     for (i = 0; i < gOverlayFunctionCount; i++) {
         const OverlayFunction *overlay_function = &gOverlayFunctions[i];
 
-        if (overlay_function->address == address) {
-            return Native_CodeIsInPlace(address, overlay_function->code);
+        if (overlay_function->address != address) {
+            continue;
         }
+        if (Native_CodeIsInPlace(address, overlay_function->code)) {
+            return TRUE;
+        }
+        is_in_overlay = TRUE;
     }
-    return TRUE;
+    return !is_in_overlay;
 }
 
 NativeFunction Native_Find(u32 address) {

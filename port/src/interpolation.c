@@ -140,6 +140,7 @@ typedef struct Operation {
     CornerMotion motions[3]; /* how each of those moves */
     u32 kept;                /* how many of the renderer's kept triangles it is, which the renderer moves itself */
     s32 left_out;            /* pictures between frames leave it out (Interpolation_SettleNear) */
+    s32 reads_frame;         /* its texels are its own frame's pixels, as drawn before it (Interpolation_KeepTexelArea) */
     s32 see_through_before;  /* they draw it see-through, as the frame before did, with blend_before */
     u32 blend_before;
     s32 color_changes;       /* a triangle's or rectangle's colour changed since the frame before, from color_before */
@@ -190,6 +191,12 @@ typedef struct TextureStart {
  * between the game's frames. A guess at how slow an animation can be; the
  * pause screen's transfers over textures, which must stop it, are a move
  * as it starts and a load as it ends.
+ *
+ * A texture the game scrolls by moving it is one too: each frame it goes
+ * to its place in two pieces, split a pixel further along, as a strip 16
+ * by 64 pixels at (560, 320) does in a ruin of Saul Kada's island, in
+ * view from most of it. So the rectangle need only be as wide and as far
+ * across as the one before and overlap it down, or the same the other way.
  */
 #define ANIMATION_FRAMES_APART_MOST 8
 
@@ -576,6 +583,7 @@ static Operation *Interpolation_Add(OperationKind kind, s32 x, s32 y, s32 width,
     operation = &frame->operations[frame->count++];
     operation->kind = kind;
     operation->color_changes = FALSE;
+    operation->reads_frame = FALSE;
     operation->texels = TEXELS_KEPT;
     return operation;
 }
@@ -692,8 +700,15 @@ static GpuBounds Interpolation_TexelArea(const GpuStyle *style, GpuBounds texels
  * textured: its frame can't be drawn again once something else goes there
  * (Interpolation_Spoil). Its palette isn't kept: the game loads some every
  * frame, such as Mega Man's at (0, 240), which would spoil every frame.
+ *
+ * A primitive can read the buffer its own frame is drawn into, as the
+ * strips do that the game draws a hot desert's or the sea bed's wavering
+ * picture with, each a row of the picture drawn so far put back a little
+ * to one side. Such a one is noted: a picture between frames must draw it
+ * from what that picture holds by then, which the renderer can't do for a
+ * triangle it keeps (Interpolation_KeepShown).
  */
-static void Interpolation_KeepTexelArea(const Operation *operation, GpuBounds texels) {
+static void Interpolation_KeepTexelArea(Operation *operation, GpuBounds texels) {
     Frame *frame;
     GpuBounds area;
     u16 columns;
@@ -704,6 +719,8 @@ static void Interpolation_KeepTexelArea(const Operation *operation, GpuBounds te
     }
     frame = Interpolation_FrameOf(operation);
     area = Interpolation_TexelArea(&operation->style, texels);
+    operation->reads_frame = Interpolation_Overlap(frame, area.left, area.top, area.right - area.left + 1,
+                                                   area.bottom - area.top + 1);
     columns = Interpolation_CellColumns(area.left, area.right);
     for (row = area.top / TEXEL_CELL_HEIGHT; row <= area.bottom / TEXEL_CELL_HEIGHT && row < TEXEL_CELL_ROWS; row++) {
         frame->texel_cells[row] |= columns;
@@ -803,29 +820,61 @@ void Interpolation_KeepFill(s32 x, s32 y, s32 width, s32 height, u16 pixel) {
     operation->pixel = pixel;
 }
 
-/*
- * Whether pixels went the same way to exactly this place a few frames ago
- * or less; either way, notes that they go there now.
- */
-static s32 Interpolation_IsRepeatedTransfer(TransferKind kind, s32 x, s32 y, s32 width, s32 height) {
-    Transfer *transfer;
-    s32 repeated;
+/* Whether a length from `start` and another overlap. */
+static s32 Interpolation_LengthsOverlap(s32 start, s32 length, s32 other_start, s32 other_length) {
+    return start < other_start + other_length && other_start < start + length;
+}
+
+/* Whether a rectangle is a transfer's own, or a piece of the same strip that overlaps it along the strip. */
+static s32 Interpolation_IsTransferAgain(const Transfer *transfer, s32 x, s32 y, s32 width, s32 height) {
+    s32 same_across = transfer->x == x && transfer->width == width;
+    s32 same_down = transfer->y == y && transfer->height == height;
+
+    return (same_across && Interpolation_LengthsOverlap(y, height, transfer->y, transfer->height))
+        || (same_down && Interpolation_LengthsOverlap(x, width, transfer->x, transfer->width));
+}
+
+/* The latest transfer kept that a rectangle of pixels going the same way repeats, or NULL. */
+static Transfer *Interpolation_TransferBefore(TransferKind kind, s32 x, s32 y, s32 width, s32 height) {
+    Transfer *latest = NULL;
     u32 i;
 
     for (i = 0; i < gTransferCount; i++) {
-        transfer = &gTransfers[i];
-        if (transfer->kind == kind && transfer->x == x && transfer->y == y && transfer->width == width
-            && transfer->height == height) {
-            repeated = gFramesStarted - transfer->frame_number <= ANIMATION_FRAMES_APART_MOST;
-            transfer->frame_number = gFramesStarted;
-            return repeated;
+        Transfer *transfer = &gTransfers[i];
+
+        if (transfer->kind == kind && Interpolation_IsTransferAgain(transfer, x, y, width, height)
+            && (latest == NULL || transfer->frame_number > latest->frame_number)) {
+            latest = transfer;
         }
     }
+    return latest;
+}
+
+/* Room for one more transfer: the oldest kept, once there is none left. */
+static Transfer *Interpolation_NewTransfer(void) {
+    Transfer *transfer;
+
     if (gTransferCount < TRANSFERS_KEPT) {
-        transfer = &gTransfers[gTransferCount++];
+        return &gTransfers[gTransferCount++];
+    }
+    transfer = &gTransfers[gNextTransfer];
+    gNextTransfer = (gNextTransfer + 1) % TRANSFERS_KEPT;
+    return transfer;
+}
+
+/*
+ * Whether pixels went the same way to this place a few frames ago or less;
+ * either way, notes that they go there now, in place of the transfer they
+ * repeat if there is one.
+ */
+static s32 Interpolation_IsRepeatedTransfer(TransferKind kind, s32 x, s32 y, s32 width, s32 height) {
+    Transfer *transfer = Interpolation_TransferBefore(kind, x, y, width, height);
+    s32 repeated = FALSE;
+
+    if (transfer != NULL) {
+        repeated = gFramesStarted - transfer->frame_number <= ANIMATION_FRAMES_APART_MOST;
     } else {
-        transfer = &gTransfers[gNextTransfer];
-        gNextTransfer = (gNextTransfer + 1) % TRANSFERS_KEPT;
+        transfer = Interpolation_NewTransfer();
     }
     transfer->kind = kind;
     transfer->x = x;
@@ -833,7 +882,7 @@ static s32 Interpolation_IsRepeatedTransfer(TransferKind kind, s32 x, s32 y, s32
     transfer->width = width;
     transfer->height = height;
     transfer->frame_number = gFramesStarted;
-    return FALSE;
+    return repeated;
 }
 
 void Interpolation_NoteTransfer(TransferKind kind, s32 x, s32 y, s32 width, s32 height) {
@@ -2138,7 +2187,7 @@ static void Interpolation_KeepShown(void) {
         if (keeps) {
             Interpolation_SettleNear(operation, &start);
         }
-        if (operation->left_out) {
+        if (operation->left_out || operation->reads_frame) {
             continue;
         }
         if (keeps && Interpolation_IsPlain(operation)) {
