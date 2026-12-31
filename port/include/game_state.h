@@ -24,9 +24,10 @@ typedef struct {
     u8 unkC;
     u8 unkD;
     u8 unkE; /* how the overlay was entered: 2 in GAME.BIN for the title's demo, 3 for the game itself */
-    u8 unkF[0xD];
-    s16 unk1C;
-    s16 unk1E;
+    u8 unkF[0x9];
+    s32 shortest_clear_time; /* in frames; -1, the most as it is compared, until a game has been finished */
+    s16 hardest_cleared;     /* the most difficult game finished; until it is set, New Game offers no choice */
+    s16 clear_count;
     u8 unk20[0x2A];
     s8 unk4A;
     union { s32 word; u8 bytes[4]; } unk4C;

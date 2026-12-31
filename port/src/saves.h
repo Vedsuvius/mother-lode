@@ -17,12 +17,16 @@
  * game's first save file, or for a new save none, and the game is
  * answered with its first save: it loads it, or saves over it, asking
  * first as it does. Once the game has written a save, its file has it too.
+ *
+ * As the game starts, its logos look through the card's saves for records
+ * of finished games, which unlock New Game's difficulties; the port looks
+ * through every save file instead.
  */
 
 /*
  * Keeps the saves in `folder` (save_files.h). While it has none, the saves
  * on the memory card file at `old_card_path`, which the port kept its card
- * in before, are copied to it as a save screen opens.
+ * in before, are copied to it as the game starts or a save screen opens.
  */
 void Saves_Init(const char *folder, const char *old_card_path);
 

@@ -3,6 +3,7 @@ Task_Init = 0x80012580;
 Task_RunAll = 0x800125FC;
 GameMode_Boot = 0x80012B94;
 GameMode_Logos = 0x80012CF0;
+Logos_ReadRecords = 0x800134B8;
 gGameState = 0x80078F90;
 D_8009C7F8 = 0x8009C7F8;
 gVBlankCount = 0x80078D98;

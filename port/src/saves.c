@@ -6,6 +6,7 @@
 #include <SDL3/SDL.h>
 
 #include "bridge.h"
+#include "game_state.h"
 #include "memcard.h"
 #include "memory.h"
 #include "memory_card.h"
@@ -84,6 +85,15 @@ static const u32 gSummaryUnknownOffsets[] = {0x128, 0x129, 0x12E};
 #define CALBANIA_NAME "Calbania"
 #define NO_PLAY_TIME (-1)
 
+/* Where in a save the game finds its records of finished games, kept in D_8009C7F8 while it runs. */
+#define RECORD_SHORTEST_TIME_OFFSET 0x130
+#define RECORD_HARDEST_OFFSET 0x134
+#define RECORD_CLEAR_COUNT_OFFSET 0x136
+
+/* What Logos_ReadRecords returns once it has looked through a card's saves. */
+#define LOGOS_NO_SAVES 1
+#define LOGOS_FOUND_SAVES 2
+
 /* Play times are counted in frames, and shown as hours, minutes and seconds of two digits each. */
 #define FRAMES_PER_SECOND 60
 #define SECONDS_PER_MINUTE 60
@@ -121,6 +131,8 @@ static CardState *gGameCard;
 static SaveSummary *gGameSummaries;
 static u32 *gGameMessageFlags;
 static const u16 *gGamePlaceNames;
+/* Where the game keeps the records of finished games. */
+static Unk8009C7F8 *gGameSettings;
 
 /* The save the card's first save is from, or for a new save will be: the one picked last. */
 static u32 gNumber;
@@ -136,6 +148,10 @@ static char gDescriptions[LINES_MOST][DESCRIPTION_SIZE];
 static char gValues[LINES_MOST][TIME_SIZE];
 static MenuChoice gChoices[LINES_MOST];
 static u32 gLineNumbers[LINES_MOST];
+
+static u16 Saves_Read16(const u8 *bytes) {
+    return bytes[0] | bytes[1] << 8;
+}
 
 static u32 Saves_Read32(const u8 *bytes) {
     return bytes[0] | bytes[1] << 8 | bytes[2] << 16 | (u32)bytes[3] << 24;
@@ -393,6 +409,44 @@ static void Saves_Import(void) {
     MemoryCard_Init();
 }
 
+/* The game's records of finished games become the best of its own and every save's. */
+static void Saves_ReadRecords(void) {
+    u8 data[SAVE_FILE_SIZE];
+    u32 number;
+
+    for (number = 1; number <= SAVE_FILES_MOST; number++) {
+        if (!SaveFiles_Read(number, data)) {
+            continue;
+        }
+        gGameSettings->shortest_clear_time =
+            MIN((u32)gGameSettings->shortest_clear_time, Saves_Read32(&data[RECORD_SHORTEST_TIME_OFFSET]));
+        gGameSettings->hardest_cleared =
+            MAX((u16)gGameSettings->hardest_cleared, Saves_Read16(&data[RECORD_HARDEST_OFFSET]));
+        gGameSettings->clear_count =
+            MAX((u16)gGameSettings->clear_count, Saves_Read16(&data[RECORD_CLEAR_COUNT_OFFSET]));
+    }
+}
+
+/* With no saves, the old card file's are read in, if it is there. */
+static void Saves_ImportIfNone(void) {
+    if (Saves_Newest() == NO_SAVE) {
+        Saves_Import();
+        Saves_ReadRecords();
+    }
+}
+
+/*
+ * In place of Logos_ReadRecords, with which the boot logos look through a
+ * card's saves for the records: they come from the save files, as the card
+ * has none on it until a save screen opens. Without them New Game would
+ * never offer the difficulties a finished game unlocks.
+ */
+static u32 Saves_ReadRecordsForLogos(void) {
+    Saves_ImportIfNone();
+    Saves_ReadRecords();
+    return Saves_Newest() != NO_SAVE ? LOGOS_FOUND_SAVES : LOGOS_NO_SAVES;
+}
+
 /*
  * The card question is answered with slot 1, and the card the game is
  * about to look at holds a save, if there is one, so that the load screen
@@ -409,9 +463,7 @@ static void Saves_AnswerCardQuestion(s32 window) {
         Saves_SetAnswer(window, ANSWER_NO_SLOT);
         return;
     }
-    if (Saves_Newest() == NO_SAVE) {
-        Saves_Import();
-    }
+    Saves_ImportIfNone();
     newest = Saves_Newest();
     Saves_PutOnCard(newest != NO_SAVE && SaveFiles_Read(newest, data) ? data : NULL);
     Saves_SetAnswer(window, ANSWER_SLOT_1);
@@ -524,6 +576,8 @@ void Saves_Init(const char *folder, const char *old_card_path) {
     gGameSummaries = Memory_HostAddress(Symbols_AddressOf("gSaveSummaries"));
     gGameMessageFlags = Memory_HostAddress(Symbols_AddressOf("gMessageFlags"));
     gGamePlaceNames = Memory_HostAddress(Symbols_AddressOf("gPlaceNames"));
+    gGameSettings = Memory_HostAddress(Symbols_AddressOf("D_8009C7F8"));
+    Native_Register(Symbols_AddressOf("Logos_ReadRecords"), NATIVE_FUNCTION(Saves_ReadRecordsForLogos));
     Native_Register(gStartWriteAddress, NATIVE_FUNCTION(Saves_StartWrite));
     Native_Register(gFinishTransferAddress, NATIVE_FUNCTION(Saves_FinishTransfer));
 }
