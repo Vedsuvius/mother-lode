@@ -95,6 +95,7 @@ The game has been played start to finish on this port, though not yet with 100% 
 - Shadows create a hole in terrain in some situations (the experimental Hidden shadows setting avoids it)
 - Some models may distort at high FPS
 - Cutscenes may have visual issues at high FPS, widescreen, etc. Game issues are being tackled before cutscenes.
+- Stuttering and heavy frame rate drops in Saul Kada Desert
 
 ## Reporting a problem
 
