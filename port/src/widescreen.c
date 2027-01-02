@@ -1,5 +1,7 @@
 #include "widescreen.h"
 
+#include <math.h>
+
 #include "bridge.h"
 #include "display.h"
 #include "ground_view.h"
@@ -357,6 +359,16 @@ void Widescreen_Squeeze(GpuStyle *style, s32 left, s32 right) {
     style->horizontal_scale = gScale;
     style->horizontal_middle = Widescreen_SqueezedToward(left, right);
     style->squeeze_area = gMenuFrame ? !MenuBackground_Has(gDrawing, gPacket) : !Widescreen_AcrossFrame(style);
+}
+
+s32 Widescreen_ModelPictureShift(s32 page_x, s32 page_y, s32 left, s32 right) {
+    float middle = (left + right) / 2.0f;
+
+    if (gDrawing < 0 || gProjectionScale == 1.0 || gLayer != LAYER_IN_FRONT_OF_WORLD || !Widescreen_FramePicture()->scene
+        || Widescreen_IsScene(page_x, page_y) || Widescreen_SpansFrame(left, right)) {
+        return 0;
+    }
+    return lround((Widescreen_SqueezedToward(left, right) - middle) * (1 - gScale));
 }
 
 /*

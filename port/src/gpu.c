@@ -9,6 +9,7 @@
 #include <math.h>
 #include <stdlib.h>
 
+#include "clear_texels.h"
 #include "ground_packets.h"
 #include "interpolation.h"
 #include "port.h"
@@ -247,6 +248,7 @@ static GpuStyle Gpu_StateStyle(void) {
     style.horizontal_scale = 1.0f;
     style.horizontal_middle = 0.0f;
     style.squeeze_area = FALSE;
+    style.in_front = FALSE;
     style.own_middle = FALSE;
     return style;
 }
@@ -681,6 +683,7 @@ static void Gpu_RunPolygon(const u32 *words) {
                    && ((command & PRIMITIVE_GOURAUD) || (style->textured && !style->raw_texture));
     Gpu_SetClut(style, clut);
     style->of_ground = Gpu_InGroundOrder(start, vertices, polygon.vertex_count);
+    style->cut_out = style->of_ground && ClearTexels_InPolygon(style, vertices, polygon.vertex_count);
     style->of_player = Silhouette_HoldsPlayer(start);
     if (Gpu_IsProjected(vertices, polygon.vertex_count)) {
         Widescreen_NoteProjected();
@@ -825,6 +828,7 @@ static void Gpu_RunRectangle(const u32 *words) {
     left = corner.x;
     right = corner.x + width;
     if (Gpu_ShowsPicture(&style)) {
+        corner.x += Widescreen_ModelPictureShift(style.page_x, style.page_y, left, right);
         Widescreen_NotePicture(style.page_x, style.page_y);
     } else if (Widescreen_AmongScene()) {
         Gpu_ShapeAcross(start, &left, &right);
@@ -1189,6 +1193,7 @@ void Gpu_Fill(s32 x, s32 y, s32 width, s32 height, u32 color) {
     width = ((width & (VRAM_WIDTH - 1)) + FILL_ALIGNMENT - 1) & ~(FILL_ALIGNMENT - 1);
     height &= VRAM_HEIGHT - 1;
     VramWrites_Note(x, y, width, height);
+    ClearTexels_NoteFill(x, y, width, height, Gpu_Color15(color));
     Widescreen_NoteFill(x, y, width, height);
     Interpolation_KeepFill(x, y, width, height, Gpu_Color15(color));
     gRenderer->fill(x, y, width, height, Gpu_Color15(color));
@@ -1196,6 +1201,7 @@ void Gpu_Fill(s32 x, s32 y, s32 width, s32 height, u32 color) {
 
 void Gpu_LoadImage(s32 x, s32 y, s32 width, s32 height, const u16 *pixels) {
     VramWrites_Note(x, y, width, height);
+    ClearTexels_NoteLoad(x, y, width, height, pixels);
     Widescreen_NoteLoad(x, y);
     Interpolation_NoteTransfer(TRANSFER_LOAD, x, y, width, height);
     gRenderer->load_image(x, y, width, height, pixels);
@@ -1227,8 +1233,10 @@ void Gpu_MoveImage(s32 from_x, s32 from_y, s32 width, s32 height, s32 x, s32 y) 
     width = Gpu_SizeInVram(width, VRAM_WIDTH);
     height = Gpu_SizeInVram(height, VRAM_HEIGHT);
     VramWrites_Note(x, y, width, height);
+    ClearTexels_NoteMove(from_x, from_y, width, height, x, y);
     Widescreen_NoteMove(from_x, from_y, width, height, x, y);
     Interpolation_NoteTransfer(TRANSFER_MOVE, x, y, width, height);
+    Interpolation_NoteModelCopied(from_x, from_y, width, height, x, y);
     gRenderer->move_image(from_x, from_y, width, height, x, y, gDraw.set_mask, gDraw.check_mask);
 }
 

@@ -54,6 +54,7 @@
 #include "screen_trails.h"
 #include "settings.h"
 #include "shadows.h"
+#include "shining_laser.h"
 #include "silhouette.h"
 #include "snow.h"
 #include "target_switch.h"
@@ -195,6 +196,7 @@ int main(int argument_count, char **arguments) {
     ScreenTrails_Init();
     Beams_Init();
     OrderedDrawers_Init();
+    ShiningLaser_Init();
     ScreenFade_Init();
     Shadows_Init();
     Silhouette_Init();

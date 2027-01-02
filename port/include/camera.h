@@ -43,7 +43,9 @@ typedef struct {
     u8 unk1C[0x10];
     VECTOR position;
     VECTOR previous_position;
-    u8 unk4C[0x48];
+    u8 unk4C[0x30];
+    SVECTOR angles;
+    u8 unk84[0x10];
     CameraView view;
     u8 unk9E[0x34];
     s16 extra_pitch;

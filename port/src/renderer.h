@@ -107,8 +107,12 @@ typedef struct GpuStyle {
     float horizontal_middle;
     s32 squeeze_area;
     s32 own_middle;
+    /* a model's polygon, drawn over all drawn before it, the world too (Interpolation_NoteModelCopied) */
+    s32 in_front;
     /* a polygon of the area's ground, its cells or tiles (ground_packets.h), but a tile's back face (gpu.c) */
     s32 of_ground;
+    /* a polygon of the ground's cut out by its texture, parts of which are clear (clear_texels.h) */
+    s32 cut_out;
     /* a polygon of Mega Man's model (silhouette.h) */
     s32 of_player;
 } GpuStyle;

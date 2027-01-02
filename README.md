@@ -90,12 +90,9 @@ Windows and `~/.local/share/motherlode` on Linux.
 The game has been played start to finish on this port, though not yet with 100% completion. Small visual glitches remain, mostly where the increased resolution or framerates take effect, in addition to some possible control related issues.
 
 - Some effects may still jitter at high FPS
-- Some cases where the screen squishes while opening the menu for a couple frames
-- Flickering legs on shield enemies
 - Shadows create a hole in terrain in some situations (the experimental Hidden shadows setting avoids it)
 - Some models may distort at high FPS
 - Cutscenes may have visual issues at high FPS, widescreen, etc. Game issues are being tackled before cutscenes.
-- Stuttering and heavy frame rate drops in Saul Kada Desert
 
 ## Reporting a problem
 

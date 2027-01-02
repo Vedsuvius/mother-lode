@@ -47,6 +47,11 @@
  *   of the world (display.h), as the HUD, text and windows are, or drawn
  *   over a picture, as the pause screen's box is. What covers the frame
  *   across, as a fade does, isn't squeezed.
+ * - A 15-bit picture in front of a scene that isn't a scene's is a model's:
+ *   Roll's development screen draws the turning weapon in the middle of the
+ *   frame, before the world covers it, and copies it into its box. The GTE
+ *   projected it narrower already, so it is only moved, as the middle of
+ *   its box is.
  * - 2D among the world, such as candle flames and an effect's ring, is
  *   drawn about a point the GTE projected, already squeezed toward the
  *   middle with the rest of the scene, so it is squeezed only about its
@@ -112,6 +117,14 @@ void Widescreen_NoteMove(s32 from_x, s32 from_y, s32 width, s32 height, s32 x, s
  * memory, squeezed across in its style if it is in front of a scene.
  */
 void Widescreen_Squeeze(GpuStyle *style, s32 left, s32 right);
+
+/*
+ * How far across a 15-bit picture drawn now from the texture page at
+ * (page_x, page_y), from the edge `left` to the edge `right`, is moved to
+ * keep its place among the 2D squeezed about it, in whole pixels: 0 unless
+ * it is a picture of a model in front of a scene.
+ */
+s32 Widescreen_ModelPictureShift(s32 page_x, s32 page_y, s32 left, s32 right);
 
 /* Whether 2D drawn now is among a scene's world, to be squeezed by Widescreen_SqueezeAmongScene. */
 s32 Widescreen_AmongScene(void);

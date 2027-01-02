@@ -57,8 +57,9 @@
 /* Its triangle is to be drawn bigger than it is (see EXPANSION); the geometry shader clears it if it can't be. */
 #define VERTEX_EXPANDED 0x10
 #define VERTEX_FILTERED 0x20 /* its triangle's texels are filtered bilinearly */
-#define VERTEX_RECTANGLE 0x40 /* it is a rectangle's, whose texels are kept to those it spans (see InTexelRange) */
+#define VERTEX_TEXELS_KEPT 0x40 /* its primitive's texels are kept to those its corners span (see InTexelRange) */
 #define VERTEX_IN_PERSPECTIVE 0x80 /* its triangle is drawn in perspective, and cut off near the camera */
+#define VERTEX_CUT_OUT 0x100 /* its triangle is the ground's, cut out by its texture (see CUT_OUT_PULL) */
 
 /*
  * How a flat primitive's vertices say it is blended (see BLENDED_BY_VERTEX):
@@ -102,6 +103,18 @@
  * float rounding, and with it where its texels would carry out to.
  */
 #define LEAST_EXPANDED_THICKNESS (1.0f / 256)
+/*
+ * How much farther from the camera than it is, as a part of its distance,
+ * the strip a triangle is moved out by is put. The strip is there to fill
+ * cracks, and is to lose to any face really there: at the same depth, it
+ * would fight the neighbour it overlaps. It is also kept no nearer than the
+ * triangle's nearest corner: carried on past a face seen almost edge on,
+ * whose depth changes a lot in a fraction of a pixel, it would come out well
+ * in front of the face beside it. A guess: enough for the neighbour's own
+ * slope within the strip, and little enough that the strip stays in front
+ * of what is behind a crack.
+ */
+#define EXPANSION_PUSH (1.0f / 1024)
 
 /*
  * Which texels a batch draws. A semi-transparent textured primitive is only
@@ -177,9 +190,31 @@
  * give or take float noise, or a corner the game worked out from whole
  * numbers that is only nearly on its neighbour's edge. A guess: with every
  * corner's distance nudged by a millionth each picture, seams that flicker
- * by depth alone hold still with this.
+ * by depth alone hold still with this. Little enough that a pillar clearly
+ * in front of the wall it stands against always hides it: at a 256th, the
+ * wall came out over the pillar's edge by turns.
  */
-#define GROUND_TIE (1.0f / 256)
+#define GROUND_TIE (1.0f / 1024)
+
+/*
+ * How much nearer the camera than it is, as a part of its distance, a piece
+ * of the ground cut out by its texture is put. The tattered cloth of Saul
+ * Kada's stalls hangs in the same place as the faces of their poles, and in
+ * the game's order either came out on top, by the camera's angle, so the
+ * cloth over the poles came and went. Put nearer by a little more than
+ * GROUND_TIE, it is always on top. A guess at how much more: enough for
+ * corners rounded to whole numbers, and little enough that a pole in front
+ * of the cloth stays there.
+ */
+#define CUT_OUT_PULL (GROUND_TIE + 1.0f / 1024)
+
+/*
+ * The same for the world's things (see OpenGl_DrawThingBatch), only as wide
+ * as float rounding: enough for faces in one place, as the front and back
+ * of the Shining Laser's scope are, and far too narrow for the faces that
+ * swap places at Mega Man's neck and elbows by the game's order.
+ */
+#define THING_TIE (1.0f / 65536)
 
 /*
  * SZ, the GTE's depth, has 16 bits. A face's depth buffer value is the
@@ -225,7 +260,7 @@ typedef struct OpenGlVertex {
     u8 texture_window[4]; /* mask x and y, offset x and y, in pixels */
     u8 color[3];
     u8 texture_depth;
-    u8 flags;
+    u16 flags;
     u8 blend; /* BLEND_NONE, or BLEND_FIRST_MODE more than a semi-transparency mode (see BLENDED_BY_VERTEX) */
     /*
      * An expanded or filtered triangle's texels, or a rectangle's: the least
@@ -252,7 +287,7 @@ static const VertexInput gVertexInputs[] = {
     {"texture_window", 4, GL_UNSIGNED_BYTE, TRUE, offsetof(OpenGlVertex, texture_window)},
     {"color", 3, GL_UNSIGNED_BYTE, FALSE, offsetof(OpenGlVertex, color)},
     {"texture_depth", 1, GL_UNSIGNED_BYTE, TRUE, offsetof(OpenGlVertex, texture_depth)},
-    {"flags", 1, GL_UNSIGNED_BYTE, TRUE, offsetof(OpenGlVertex, flags)},
+    {"flags", 1, GL_UNSIGNED_SHORT, TRUE, offsetof(OpenGlVertex, flags)},
     {"blend", 1, GL_UNSIGNED_BYTE, TRUE, offsetof(OpenGlVertex, blend)},
     {"texel_range", 4, GL_UNSIGNED_SHORT, TRUE, offsetof(OpenGlVertex, texel_range)},
 };
@@ -340,6 +375,8 @@ typedef enum Placement {
     PLACED_ON_SURFACE,
     /* A thing that is Mega Man's, while what the ground hides of him is drawn as a silhouette (see OpenGl_DrawSilhouette). */
     PLACED_PLAYER,
+    /* A thing drawn over all that was drawn before it, the world too, as in a box in front of the world. */
+    PLACED_IN_FRONT,
 } Placement;
 
 /*
@@ -368,6 +405,16 @@ static const VramRect gNothing = {VRAM_WIDTH, VRAM_HEIGHT, 0, 0};
     "    flat uint flags;\n"              \
     "    flat uint blend;\n"              \
     "    flat uvec4 texel_range;\n"
+
+/*
+ * What else the geometry shader hands on: how much of each of the triangle's
+ * own corners a point is made of, negative in the strip it was moved out by,
+ * and how far from the camera the nearest of them is.
+ */
+#define GLSL_PRIMITIVE_FIELDS                 \
+    GLSL_CORNER_FIELDS                        \
+    "    noperspective vec3 corner_shares;\n" \
+    "    flat float nearest_corner;\n"
 
 /*
  * Each corner goes on to the geometry shader as it is given, but a kept
@@ -475,14 +522,18 @@ static const char gGeometryShader[] =
     GLSL_CORNER_FIELDS
     "} corners[];\n"
     "out Primitive {\n"
-    GLSL_CORNER_FIELDS
+    GLSL_PRIMITIVE_FIELDS
     "} primitive;\n"
-    /* A triangle's corners as they are drawn: where, how far from the camera, and the texel and colour there. */
+    /*
+     * A triangle's corners as they are drawn: where, how far from the camera,
+     * the texel and colour there, and how much of each corner given it is.
+     */
     "struct Drawn {\n"
     "    vec2 position;\n"
     "    float w;\n"
     "    vec2 texel;\n"
     "    vec3 color;\n"
+    "    vec3 corner_shares;\n"
     "};\n"
     /* Twice the area of the triangle from a to b to a point: positive if it turns one way, negative the other. */
     "float TwiceArea(vec2 a, vec2 b, vec2 point) {\n"
@@ -526,19 +577,21 @@ static const char gGeometryShader[] =
     "    float inverse_w = 0.0;\n"
     "    vec2 texel = vec2(0.0);\n"
     "    vec3 color = vec3(0.0);\n"
+    "    vec3 shares;\n"
     "    for (int i = 0; i < 3; i++) {\n"
     /* The point's barycentric coordinates: how much of each corner it is made of, negative for one it is beyond. */
-    "        float weight = TwiceArea(triangle[(i + 1) % 3].position, triangle[(i + 2) % 3].position, point)\n"
-    "                     / twice_area;\n"
-    "        inverse_w += weight / triangle[i].w;\n"
-    "        texel += weight * triangle[i].texel / triangle[i].w;\n"
-    "        color += weight * triangle[i].color / triangle[i].w;\n"
+    "        shares[i] = TwiceArea(triangle[(i + 1) % 3].position, triangle[(i + 2) % 3].position, point)\n"
+    "                  / twice_area;\n"
+    "        inverse_w += shares[i] / triangle[i].w;\n"
+    "        texel += shares[i] * triangle[i].texel / triangle[i].w;\n"
+    "        color += shares[i] * triangle[i].color / triangle[i].w;\n"
     "    }\n"
     /* Not `inverse_w <= 0.0`: a sum that isn't a number has no corner either. */
     "    if (!(inverse_w > 0.0)) {\n"
     "        return false;\n"
     "    }\n"
-    "    corner = Drawn(point, 1.0 / inverse_w, texel / inverse_w, clamp(color / inverse_w, 0.0, 255.0));\n"
+    "    corner = Drawn(point, 1.0 / inverse_w, texel / inverse_w, clamp(color / inverse_w, 0.0, 255.0),\n"
+    "                   shares);\n"
     "    return true;\n"
     "}\n"
     /*
@@ -578,8 +631,11 @@ static const char gGeometryShader[] =
     "    uint flags = corners[0].flags;\n"
     "    Drawn triangle[3];\n"
     "    for (int i = 0; i < 3; i++) {\n"
-    "        triangle[i] = Drawn(corners[i].position, corners[i].w, corners[i].texel, corners[i].color);\n"
+    "        vec3 shares = vec3(0.0);\n"
+    "        shares[i] = 1.0;\n"
+    "        triangle[i] = Drawn(corners[i].position, corners[i].w, corners[i].texel, corners[i].color, shares);\n"
     "    }\n"
+    "    float nearest_corner = min(triangle[0].w, min(triangle[1].w, triangle[2].w));\n"
     "    if ((flags & uint(VERTEX_EXPANDED)) != 0u && !Expand(triangle)) {\n"
     "        flags &= ~uint(VERTEX_EXPANDED);\n"
     "    }\n"
@@ -604,6 +660,8 @@ static const char gGeometryShader[] =
     "        primitive.flags = flags;\n"
     "        primitive.blend = corners[i].blend;\n"
     "        primitive.texel_range = corners[i].texel_range;\n"
+    "        primitive.corner_shares = triangle[i].corner_shares;\n"
+    "        primitive.nearest_corner = nearest_corner;\n"
     "        EmitVertex();\n"
     "    }\n"
     "    EndPrimitive();\n"
@@ -619,8 +677,11 @@ static const char gFragmentShader[] =
     GLSL_DEFINE(VERTEX_DITHERED)
     GLSL_DEFINE(VERTEX_SET_MASK)
     GLSL_DEFINE(VERTEX_EXPANDED)
+    GLSL_DEFINE(EXPANSION_PUSH)
+    GLSL_DEFINE(VERTEX_CUT_OUT)
+    GLSL_DEFINE(CUT_OUT_PULL)
     GLSL_DEFINE(VERTEX_FILTERED)
-    GLSL_DEFINE(VERTEX_RECTANGLE)
+    GLSL_DEFINE(VERTEX_TEXELS_KEPT)
     GLSL_DEFINE(SILHOUETTE_COLOR)
     GLSL_DEFINE(SILHOUETTE_SHARE)
     GLSL_DEFINE(TEXELS_OPAQUE)
@@ -637,17 +698,19 @@ static const char gFragmentShader[] =
     "uniform bool true_color;\n"
     "uniform bool multisampled;\n"
     "uniform ivec2 target_origin;\n"
-    /* The world's primitives taking the pixels they cover for it (see OpenGl_TakeFlatPixels). */
+    /* The world's primitives taking the pixels they cover for it (see OpenGl_TakePixels). */
     "uniform bool taking_pixels;\n"
     /* What the ground hides of Mega Man drawn over it, as his shape alone (see OpenGl_DrawSilhouette). */
     "uniform bool silhouette;\n"
     /*
      * How much nearer the camera the depth is put, as a part of the
-     * distance (see OpenGl_DrawOnSurfaceBatch and OpenGl_DrawGroundBatch).
+     * distance (see OpenGl_DrawOnSurfaceBatch, OpenGl_DrawGroundBatch and
+     * OpenGl_DrawThingBatch).
      */
     "uniform float pull;\n"
+    "uniform bool without_strips;\n"
     "in Primitive {\n"
-    GLSL_CORNER_FIELDS
+    GLSL_PRIMITIVE_FIELDS
     "} primitive;\n"
     "layout(location = 0, index = 0) out vec4 pixel;\n"
     /* How much of the pixel behind stays, where the batch is blended by vertex (see BLENDED_BY_VERTEX). */
@@ -670,9 +733,11 @@ static const char gFragmentShader[] =
      * so a sample just short of its far edge would be rounded up past it by
      * INTERPOLATION_ERROR, or, multisampled without supersampling, be read
      * at a pixel's middle beyond it: a seam between sprites drawn side by
-     * side, as the minimap's squares are. The last row and column are left
-     * out: a triangle in precise geometry shows those only where an edge
-     * passes exactly through a pixel's sample point, and a rectangle never.
+     * side, as the minimap's squares are. So has a triangle placed on the
+     * screen that smooth motion moves, as the blizzard's tiles are. The last
+     * row and column are left out: a triangle in precise geometry shows
+     * those only where an edge passes exactly through a pixel's sample
+     * point, and a rectangle never.
      */
     "vec2 InTexelRange(vec2 position) {\n"
     "    vec2 first = vec2(primitive.texel_range.xy);\n"
@@ -754,6 +819,26 @@ static const char gFragmentShader[] =
     "    vec3 channels = opaque_weight > 0.0 ? sum / opaque_weight : vec3(0.0);\n"
     "    return Sample(channels, mask_bit, opaque_weight < 0.5);\n"
     "}\n"
+    /* Whether the pixel is in the strip its triangle was moved out by (see EXPANSION). */
+    "bool InStrip() {\n"
+    "    vec3 shares = primitive.corner_shares;\n"
+    "    return (primitive.flags & uint(VERTEX_EXPANDED)) != 0u && min(shares.x, min(shares.y, shares.z)) < 0.0;\n"
+    "}\n"
+    /*
+     * How far from the camera the pixel is. In perspective, gl_FragCoord.w is
+     * 1 over that. The strip an expanded triangle is moved out by is put
+     * farther (see EXPANSION_PUSH), and the rest of what is cut out nearer
+     * (see CUT_OUT_PULL).
+     */
+    "float DistanceFromCamera() {\n"
+    "    float distance = 1.0 / gl_FragCoord.w;\n"
+    "    if (InStrip()) {\n"
+    "        distance = max(distance, primitive.nearest_corner) * (1.0 + EXPANSION_PUSH);\n"
+    "    } else if ((primitive.flags & uint(VERTEX_CUT_OUT)) != 0u) {\n"
+    "        distance *= 1.0 - CUT_OUT_PULL;\n"
+    "    }\n"
+    "    return distance;\n"
+    "}\n"
     /* An 8-bit-per-channel colour down to the GPU's 5 bits, after adding the dither offset. */
     "uvec3 To5Bits(ivec3 color, int dither_offset) {\n"
     "    return uvec3(clamp(color + dither_offset, 0, 255) >> 3);\n"
@@ -764,13 +849,16 @@ static const char gFragmentShader[] =
     "        gl_FragDepth = 1.0;\n"
     "        return;\n"
     "    }\n"
+    "    if (without_strips && InStrip()) {\n"
+    "        discard;\n"
+    "    }\n"
     "    int flags = int(primitive.flags);\n"
     /* The pixel of video memory, at the PS1's resolution, that this is part of. */
     "    ivec2 position = ivec2(gl_FragCoord.xy) / vram_scale + target_origin;\n"
     "    vec3 exact_color = AtSamplePoint(primitive.color);\n"
     "    ivec3 color = ivec3(exact_color + INTERPOLATION_ERROR);\n"
     "    vec2 texel_position = AtSamplePoint(primitive.texel) + INTERPOLATION_ERROR;\n"
-    "    if ((flags & (VERTEX_EXPANDED | VERTEX_RECTANGLE)) != 0) {\n"
+    "    if ((flags & (VERTEX_EXPANDED | VERTEX_TEXELS_KEPT)) != 0) {\n"
     "        texel_position = InTexelRange(texel_position);\n"
     "    }\n"
     "    int dither_offset = (flags & VERTEX_DITHERED) != 0 ? dither[position.y % 4 * 4 + position.x % 4] : 0;\n"
@@ -819,8 +907,7 @@ static const char gFragmentShader[] =
     "        pixel = vec4(SILHOUETTE_COLOR * SILHOUETTE_SHARE, 0.0);\n"
     "        behind_kept = vec4(1.0 - SILHOUETTE_SHARE);\n"
     "    }\n"
-    /* In perspective, gl_FragCoord.w is 1 over the distance from the camera. */
-    "    float from_camera = (1.0 - pull) / gl_FragCoord.w;\n"
+    "    float from_camera = (1.0 - pull) * DistanceFromCamera();\n"
     "    gl_FragDepth = clamp(log2(from_camera) / float(DEPTH_BITS), 0.0, 1.0);\n"
     "}\n";
 
@@ -880,6 +967,7 @@ static GLint gTargetSizeLocation;
 static GLint gTakingPixelsLocation;
 static GLint gSilhouetteLocation;
 static GLint gPullLocation;
+static GLint gWithoutStripsLocation;
 static GLint gFractionLocation;
 static GLint gCameraNowLocation;
 static GLint gCameraThenLocation;
@@ -919,8 +1007,14 @@ static KeptSet gKeptSets[RENDERER_KEPT_SETS];
 static KeptSet *gKeeping;
 static KeptVertex gKeptVertices[RENDERER_KEPT_TRIANGLES * 3];
 
-/* What has been drawn into since the copy was last brought up to date. */
+/*
+ * What has been drawn into since the copy was last brought up to date: a
+ * rectangle round all of it, and which rows of video memory. The rows tell
+ * apart the strips of a wavering picture, which each read a row of the
+ * frame and draw over it (see OpenGl_IsStale).
+ */
 static VramRect gStale;
+static u8 gStaleRows[VRAM_HEIGHT];
 
 /* Where primitives, fills and images are drawn: video memory, or a picture of a rectangle of it. */
 typedef struct Target {
@@ -1114,15 +1208,16 @@ static void OpenGl_EndWorldBatch(void) {
  * nothing and reading no texels: a pixel taken where a texel is see-through
  * is left as it was, and the world's primitives after draw over it as they
  * would have. Flat is how the PS1 draws everything, in the game's order, so
- * the world is drawn over it whatever depth was left there.
+ * the world is drawn over it whatever depth was left there. One in front of
+ * everything takes the world's pixels so too.
  */
-static void OpenGl_TakeFlatPixels(GLint first, GLsizei count) {
+static void OpenGl_TakePixels(GLint first, GLsizei count, s32 from_world) {
     gGl.Enable(GL_DEPTH_TEST);
     gGl.DepthFunc(GL_ALWAYS);
     gGl.ColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     gGl.Uniform1i(gTakingPixelsLocation, TRUE);
     /* A thing's stencil value is greater than a flat pixel's alone. */
-    gGl.StencilFunc(GL_GREATER, STENCIL_THING, STENCIL_MASK);
+    gGl.StencilFunc(from_world ? GL_ALWAYS : GL_GREATER, STENCIL_THING, STENCIL_MASK);
     gGl.StencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
     gGl.DrawArrays(GL_TRIANGLES, first, count);
     gGl.Uniform1i(gTakingPixelsLocation, FALSE);
@@ -1142,16 +1237,28 @@ static void OpenGl_TakeFlatPixels(GLint first, GLsizei count) {
  * as it moves.
  *
  * They are drawn where they are nearer than what the world drew there
- * before. A semi-transparent one leaves the depth as it was, as what is
+ * before. Between faces in the same place, as the front and back of a flat
+ * part are, rounding would pick one pixel by pixel, anew as they move, so
+ * the game's order decides: an opaque batch first finds the nearest at each
+ * pixel, then all within THING_TIE of it are drawn in that order, the last
+ * on top. A semi-transparent one leaves the depth as it was, as what is
  * behind it shows through.
  */
 static void OpenGl_DrawThingBatch(const BatchState *state, GLint first, GLsizei count) {
-    OpenGl_TakeFlatPixels(first, count);
-    gGl.DepthMask(state->blended ? GL_FALSE : GL_TRUE);
+    OpenGl_TakePixels(first, count, state->placement == PLACED_IN_FRONT);
     /* Where a thing or the ground drew last. */
     gGl.StencilFunc(GL_LEQUAL, STENCIL_THING, STENCIL_MASK);
     gGl.StencilOp(GL_KEEP, GL_KEEP, OpenGl_DrawnStencil(state));
+    if (!state->blended) {
+        /* Depth alone: the nearest. */
+        gGl.ColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        gGl.DrawArrays(GL_TRIANGLES, first, count);
+        gGl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    }
+    gGl.DepthMask(GL_FALSE);
+    gGl.Uniform1f(gPullLocation, THING_TIE);
     gGl.DrawArrays(GL_TRIANGLES, first, count);
+    gGl.Uniform1f(gPullLocation, 0.0f);
     OpenGl_EndWorldBatch();
 }
 
@@ -1170,15 +1277,19 @@ static void OpenGl_DrawThingBatch(const BatchState *state, GLint first, GLsizei 
  * the game's order alone, a wall drawn after the top of a block in front of
  * it, as its average depth can put it, covers that top.
  *
- * An opaque batch first finds the nearest of the ground at each pixel, as
- * a depth buffer would, marking the pixels where that is nearer than a
+ * An opaque batch is first drawn as a depth buffer has it, the nearest of
+ * the ground at each pixel, marking the pixels where that is nearer than a
  * thing drawn there as the ground's. Then every piece of the ground within
  * GROUND_TIE of the nearest is drawn there, in the game's order, the last
- * on top; the depth stays the nearest. A semi-transparent batch leaves the
+ * on top; the depth stays the nearest. The strips triangles are moved out by
+ * (see EXPANSION) are left out of that, so one shows only where no piece
+ * really there is as near. In the game's order, which changes with the
+ * camera, a strip and the piece it overlaps came out on top by turns, and
+ * the edges of doors and pillars flickered. A semi-transparent batch leaves the
  * depth as it was, as what is behind it shows through.
  */
 static void OpenGl_DrawGroundBatch(const BatchState *state, GLint first, GLsizei count) {
-    OpenGl_TakeFlatPixels(first, count);
+    OpenGl_TakePixels(first, count, FALSE);
     if (state->blended) {
         /* Over a thing, where nearer than it. */
         gGl.DepthMask(GL_FALSE);
@@ -1186,20 +1297,20 @@ static void OpenGl_DrawGroundBatch(const BatchState *state, GLint first, GLsizei
         gGl.StencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
         gGl.DrawArrays(GL_TRIANGLES, first, count);
     } else {
-        /* Depth alone: the nearest, marked as the ground's where the batch is it. */
-        gGl.ColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        /* The nearest, marked as the ground's where the batch is it. */
         gGl.StencilFunc(GL_ALWAYS, STENCIL_GROUND, STENCIL_MASK);
         gGl.StencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
         gGl.DrawArrays(GL_TRIANGLES, first, count);
-        gGl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         gGl.DepthMask(GL_FALSE);
     }
-    /* Over the ground, each piece within GROUND_TIE of the nearest, in the game's order. */
+    /* Over the ground, each piece within GROUND_TIE of the nearest but for strips, in the game's order. */
+    gGl.Uniform1i(gWithoutStripsLocation, TRUE);
     gGl.Uniform1f(gPullLocation, GROUND_TIE);
     gGl.StencilFunc(GL_EQUAL, STENCIL_GROUND, STENCIL_MASK);
     gGl.StencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
     gGl.DrawArrays(GL_TRIANGLES, first, count);
     gGl.Uniform1f(gPullLocation, 0.0f);
+    gGl.Uniform1i(gWithoutStripsLocation, FALSE);
     OpenGl_EndWorldBatch();
 }
 
@@ -1293,12 +1404,13 @@ static void OpenGl_DrawBatch(const BatchState *state, GLint first, GLsizei count
         break;
     case PLACED_THING:
     case PLACED_PLAYER:
+    case PLACED_IN_FRONT:
         OpenGl_DrawThingBatch(state, first, count);
         break;
     case PLACED_ON_SURFACE:
         if (gShadowsHidden) {
             /* Drawn once the world is; what is flat under it now, as a floor that is a picture, is the world's by then. */
-            OpenGl_TakeFlatPixels(first, count);
+            OpenGl_TakePixels(first, count, FALSE);
             OpenGl_EndWorldBatch();
         } else {
             OpenGl_DrawOnSurfaceBatch(first, count);
@@ -1344,6 +1456,27 @@ static void OpenGl_SetMoment(const KeptMoment *moment) {
     gGl.Uniform1f(gFartherLocation, moment->farther);
 }
 
+/* Marks the rows of video memory from `top` to before `bottom` as drawn into. */
+static void OpenGl_MarkRows(u8 rows[VRAM_HEIGHT], s32 top, s32 bottom) {
+    top = MAX(top, 0);
+    bottom = MIN(bottom, VRAM_HEIGHT);
+    if (bottom > top) {
+        memset(&rows[top], TRUE, bottom - top);
+    }
+}
+
+/* Whether any of the rows of video memory from `top` to before `bottom` is marked as drawn into. */
+static s32 OpenGl_AnyRowMarked(const u8 rows[VRAM_HEIGHT], s32 top, s32 bottom) {
+    s32 row;
+
+    for (row = MAX(top, 0); row < MIN(bottom, VRAM_HEIGHT); row++) {
+        if (rows[row]) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 /* Adds a part of video memory, its right and bottom exclusive, to what the copy is out of date for. */
 static void OpenGl_MarkStale(s32 left, s32 top, s32 right, s32 bottom) {
     if (right <= left || bottom <= top) {
@@ -1353,14 +1486,22 @@ static void OpenGl_MarkStale(s32 left, s32 top, s32 right, s32 bottom) {
     gStale.top = MIN(gStale.top, top);
     gStale.right = MAX(gStale.right, right);
     gStale.bottom = MAX(gStale.bottom, bottom);
+    OpenGl_MarkRows(gStaleRows, top, bottom);
 }
 
-/* Whether the copy is out of date for a part of video memory, which may wrap around its right edge. */
+/*
+ * Whether the copy is out of date for a part of video memory, which may
+ * wrap around its right edge: whether it is in the rectangle drawn into,
+ * in a row drawn into. By the rectangle alone, each of the 480 strips of a
+ * wavering picture had the copy given the whole frame again, which tripled
+ * the GPU's work in a hot desert.
+ */
 static s32 OpenGl_IsStale(s32 x, s32 y, s32 width, s32 height) {
     if (x + width > VRAM_WIDTH) {
         return OpenGl_IsStale(x, y, VRAM_WIDTH - x, height) || OpenGl_IsStale(0, y, x + width - VRAM_WIDTH, height);
     }
-    return x < gStale.right && x + width > gStale.left && y < gStale.bottom && y + height > gStale.top;
+    return x < gStale.right && x + width > gStale.left && y < gStale.bottom && y + height > gStale.top
+        && OpenGl_AnyRowMarked(gStaleRows, y, y + height);
 }
 
 /* Binds the vertices of a run noted for once the world is drawn, at its moment, and sets its drawing area. */
@@ -1637,10 +1778,45 @@ static void OpenGl_FreshenCopy(s32 x, s32 y, s32 width, s32 height) {
     OpenGl_Blit(&gVram, gScale, gStale.left, gStale.top, &gCopy, gScale, gStale.left, gStale.top,
                 gStale.right - gStale.left, gStale.bottom - gStale.top);
     gStale = gNothing;
+    memset(gStaleRows, FALSE, sizeof(gStaleRows));
 }
 
-/* Brings the copy up to date where a textured primitive reads: its texture page, and its CLUT if it has one. */
-static void OpenGl_FreshenTexture(const GpuStyle *style) {
+/*
+ * The part of video memory a primitive's vertices read 15-bit texels from:
+ * the whole texels between the least and the most of them, the most
+ * exclusive, each way, and at least one. A strip one row high reads that
+ * row and no part of the next.
+ */
+static VramRect OpenGl_TexelsRead(const OpenGlVertex *vertices, u32 count, const GpuStyle *style) {
+    float left = vertices[0].u;
+    float top = vertices[0].v;
+    float right = vertices[0].u;
+    float bottom = vertices[0].v;
+    VramRect read;
+    u32 i;
+
+    for (i = 1; i < count; i++) {
+        left = MIN(left, vertices[i].u);
+        top = MIN(top, vertices[i].v);
+        right = MAX(right, vertices[i].u);
+        bottom = MAX(bottom, vertices[i].v);
+    }
+    read.left = style->page_x + (s32)floorf(left);
+    read.top = style->page_y + (s32)floorf(top);
+    read.right = style->page_x + MAX((s32)ceilf(right), (s32)floorf(left) + 1);
+    read.bottom = style->page_y + MAX((s32)ceilf(bottom), (s32)floorf(top) + 1);
+    return read;
+}
+
+/*
+ * Brings the copy up to date where a textured primitive reads: its texture
+ * page, and its CLUT if it has one; or of a 15-bit texture, which the frame
+ * itself can be, only the texels its corners span, unless a texture window
+ * moves them.
+ */
+static void OpenGl_FreshenTexture(const OpenGlVertex *vertices, u32 count, const GpuStyle *style) {
+    VramRect read;
+
     switch (style->texture_depth) {
     case DEPTH_4_BIT:
         OpenGl_FreshenCopy(style->page_x, style->page_y, PAGE_WIDTH_4_BIT, PAGE_HEIGHT);
@@ -1651,7 +1827,12 @@ static void OpenGl_FreshenTexture(const GpuStyle *style) {
         OpenGl_FreshenCopy(style->clut_x, style->clut_y, CLUT_WIDTH_8_BIT, 1);
         break;
     default:
-        OpenGl_FreshenCopy(style->page_x, style->page_y, PAGE_WIDTH_15_BIT, PAGE_HEIGHT);
+        if (style->window_mask_x != 0 || style->window_mask_y != 0) {
+            OpenGl_FreshenCopy(style->page_x, style->page_y, PAGE_WIDTH_15_BIT, PAGE_HEIGHT);
+            break;
+        }
+        read = OpenGl_TexelsRead(vertices, count, style);
+        OpenGl_FreshenCopy(read.left, read.top, read.right - read.left, read.bottom - read.top);
         break;
     }
 }
@@ -1783,54 +1964,11 @@ static u32 OpenGl_PrimitiveStates(const GpuStyle *style, Placement placement, Ba
     return 1;
 }
 
-/*
- * The part of video memory a primitive's vertices read 15-bit texels from:
- * the whole texels between the least and the most of them, the most
- * exclusive, each way, and at least one. A strip one row high reads that
- * row and no part of the next.
- */
-static VramRect OpenGl_TexelsRead(const OpenGlVertex *vertices, u32 count, const GpuStyle *style) {
-    float left = vertices[0].u;
-    float top = vertices[0].v;
-    float right = vertices[0].u;
-    float bottom = vertices[0].v;
-    VramRect read;
-    u32 i;
-
-    for (i = 1; i < count; i++) {
-        left = MIN(left, vertices[i].u);
-        top = MIN(top, vertices[i].v);
-        right = MAX(right, vertices[i].u);
-        bottom = MAX(bottom, vertices[i].v);
-    }
-    read.left = style->page_x + (s32)floorf(left);
-    read.top = style->page_y + (s32)floorf(top);
-    read.right = style->page_x + MAX((s32)ceilf(right), (s32)floorf(left) + 1);
-    read.bottom = style->page_y + MAX((s32)ceilf(bottom), (s32)floorf(top) + 1);
-    return read;
-}
-
 /* Notes the rows a primitive is drawn into the picture over, where the copy of the picture's pixels is behind now. */
 static void OpenGl_NotePictureDrawn(const OpenGlVertex *vertices, u32 count) {
     GpuBounds bounds = OpenGl_Bounds(vertices, count);
-    s32 top = MAX(bounds.top, 0);
-    s32 bottom = MIN(MAX(bounds.bottom, bounds.top + 1), VRAM_HEIGHT);
 
-    if (bottom > top) {
-        memset(&gPictureRowsDrawn[top], TRUE, bottom - top);
-    }
-}
-
-/* Whether the picture was drawn into, in any of the rows of video memory from `top` to before `bottom`. */
-static s32 OpenGl_PictureDrawnIn(s32 top, s32 bottom) {
-    s32 row;
-
-    for (row = MAX(top, 0); row < MIN(bottom, VRAM_HEIGHT); row++) {
-        if (gPictureRowsDrawn[row]) {
-            return TRUE;
-        }
-    }
-    return FALSE;
+    OpenGl_MarkRows(gPictureRowsDrawn, bounds.top, MAX(bounds.bottom, bounds.top + 1));
 }
 
 /*
@@ -1860,7 +1998,7 @@ static void OpenGl_ReadPicture(const OpenGlVertex *vertices, u32 count, const Gp
     if (!OpenGl_Overlap(read, picture)) {
         return;
     }
-    if (OpenGl_Overlap(gPictureRead, picture) && !OpenGl_PictureDrawnIn(read.top, read.bottom)) {
+    if (OpenGl_Overlap(gPictureRead, picture) && !OpenGl_AnyRowMarked(gPictureRowsDrawn, read.top, read.bottom)) {
         return;
     }
     OpenGl_Flush();
@@ -1884,7 +2022,7 @@ static void OpenGl_DrawPrimitive(const OpenGlVertex *vertices, u32 count, const 
     u32 i;
 
     if (style->textured) {
-        OpenGl_FreshenTexture(style);
+        OpenGl_FreshenTexture(vertices, count, style);
     }
     if (style->textured && !OpenGl_DrawingVram()) {
         OpenGl_ReadPicture(vertices, count, style);
@@ -1899,7 +2037,8 @@ static void OpenGl_DrawPrimitive(const OpenGlVertex *vertices, u32 count, const 
     bounds = OpenGl_Bounds(vertices, count);
     OpenGl_AreaAcross(style, &area_left, &area_right);
     OpenGl_MarkStale(MAX(bounds.left, (s32)floorf(area_left)), MAX(bounds.top, style->area_top),
-                     MIN(bounds.right + 1, (s32)ceilf(area_right)), MIN(bounds.bottom, style->area_bottom) + 1);
+                     MIN(bounds.right + 1, (s32)ceilf(area_right)),
+                     MIN(MAX(bounds.bottom, bounds.top + 1), style->area_bottom + 1));
 }
 
 /*
@@ -1941,7 +2080,7 @@ static OpenGlVertex OpenGl_Vertex(const GpuVertex *vertex, const GpuStyle *style
     return result;
 }
 
-/* The texels a triangle's corners span, for the shader to keep its expanded edges, filtering and rectangles to. */
+/* The texels a triangle's corners span, for the shader to keep what it draws to (see InTexelRange and Bilinear). */
 static void OpenGl_SetTexelRange(OpenGlVertex vertices[3]) {
     u16 range[4];
     u32 i;
@@ -1964,6 +2103,9 @@ static Placement OpenGl_TrianglePlacement(const GpuVertex *v0, const GpuVertex *
     if (!in_perspective) {
         return PLACED_FLAT;
     }
+    if (style->in_front) {
+        return PLACED_IN_FRONT;
+    }
     if (style->of_ground) {
         return PLACED_GROUND;
     }
@@ -1980,12 +2122,13 @@ static Placement OpenGl_TrianglePlacement(const GpuVertex *v0, const GpuVertex *
  * perspective, to be expanded if solid, as part of the world (see
  * Placement). Others, such as text and menus, are drawn
  * flat, even where smooth motion places their corners at exact positions,
- * and keep their sharp texels.
+ * and keep their sharp texels, and there only those their corners span.
  */
 static Placement OpenGl_TriangleVertices(const GpuVertex *v0, const GpuVertex *v1, const GpuVertex *v2,
                                          const GpuStyle *style, OpenGlVertex vertices[3]) {
     s32 projected = v0->projected && v1->projected && v2->projected;
-    s32 in_perspective = projected && gPreciseGeometry && v0->precise && v1->precise && v2->precise;
+    s32 exact = gPreciseGeometry && v0->precise && v1->precise && v2->precise;
+    s32 in_perspective = projected && exact;
     u32 i;
 
     vertices[0] = OpenGl_Vertex(v0, style, in_perspective);
@@ -1997,9 +2140,14 @@ static Placement OpenGl_TriangleVertices(const GpuVertex *v0, const GpuVertex *v
             vertices[i].flags |= VERTEX_FILTERED;
         }
     }
+    if (exact && !projected) {
+        for (i = 0; i < 3; i++) {
+            vertices[i].flags |= VERTEX_TEXELS_KEPT;
+        }
+    }
     if (in_perspective && !style->semi_transparent) {
         for (i = 0; i < 3; i++) {
-            vertices[i].flags |= VERTEX_EXPANDED;
+            vertices[i].flags |= VERTEX_EXPANDED | (style->cut_out ? VERTEX_CUT_OUT : 0);
         }
     }
     return OpenGl_TrianglePlacement(v0, v1, v2, style, in_perspective);
@@ -2048,7 +2196,7 @@ static s32 OpenGl_RectangleVertices(const GpuVertex *corner, s32 width, s32 heig
     OpenGl_SetTexelRange(&vertices[0]);
     OpenGl_SetTexelRange(&vertices[3]);
     for (i = 0; i < RECTANGLE_VERTICES; i++) {
-        vertices[i].flags |= VERTEX_RECTANGLE;
+        vertices[i].flags |= VERTEX_TEXELS_KEPT;
     }
     return TRUE;
 }
@@ -2142,6 +2290,7 @@ static void OpenGl_SetUpProgram(void) {
     gTakingPixelsLocation = Gl_UniformLocation(gProgram, "taking_pixels");
     gSilhouetteLocation = Gl_UniformLocation(gProgram, "silhouette");
     gPullLocation = Gl_UniformLocation(gProgram, "pull");
+    gWithoutStripsLocation = Gl_UniformLocation(gProgram, "without_strips");
     gFractionLocation = Gl_UniformLocation(gProgram, "fraction");
     gCameraNowLocation = Gl_UniformLocation(gProgram, "camera_now");
     gCameraThenLocation = Gl_UniformLocation(gProgram, "camera_then");

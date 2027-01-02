@@ -18,6 +18,20 @@
  * reticle's own drawing too, to give the corners of its triangles what
  * they are.
  */
+/* A glow's entry, as far as the port reads it. */
+typedef struct {
+    u8 first_spoke;
+    u8 last_spoke;
+    u8 spoke_offset;
+    s8 squash;
+    u32 command;  /* its kind, and once drawn GLOW_DRAWN_COMMAND */
+    u32 place_xy; /* in the world, or on the screen */
+    u32 outer_color;
+    u32 place_z;  /* with how many places its spokes' step is shifted left, in the third byte */
+    u16 inner_radius;
+    s16 outer_radius;
+} GlowEntry;
+
 void Effects_Init(void);
 
 /* Whether the lock-on reticle was drawn in the frame the game last drew: whether Mega Man is locked on. */

@@ -14,6 +14,7 @@
 #include "primitive.h"
 #include "scratchpad.h"
 #include "screen_motion.h"
+#include "shining_laser.h"
 #include "turned_quad.h"
 
 /* func_800390E8, which draws the effects' entries. */
@@ -94,20 +95,6 @@ typedef struct {
  */
 #define GLOW_ORDER_SLACK 16
 
-/* A glow's entry, as far as the port reads it. */
-typedef struct {
-    u8 first_spoke;
-    u8 last_spoke;
-    u8 spoke_offset;
-    s8 squash;
-    u32 command;  /* its kind, and once drawn GLOW_DRAWN_COMMAND */
-    u32 place_xy; /* in the world, or on the screen */
-    u32 outer_color;
-    u32 place_z;  /* with how many places its spokes' step is shifted left, in the third byte */
-    u16 inner_radius;
-    s16 outer_radius;
-} GlowEntry;
-
 /* A ring's entry, as far as the port reads it. */
 typedef struct {
     u8 unk0[0x10];
@@ -131,9 +118,17 @@ typedef struct {
     u8 outer_larger; /* its outer radius is larger than its inner */
 } GlowShape;
 
+/* What the port says a glow's middle is, where no other of its frame is the same (PreciseVertex.unique). */
+typedef struct {
+    s32 known;
+    u32 source_address;
+    s16 source[3];
+} GlowName;
+
 /* A glow drawn in a frame of the game's, kept for the next. */
 typedef struct {
     GlowShape shape;
+    GlowName name;
     s32 middle_x; /* its middle on the screen */
     s32 middle_y;
     u32 corner_count;
@@ -341,15 +336,30 @@ static s32 Effects_SameGlowShape(const KeptGlow *glow, const GlowShape *shape, u
     return glow->corner_count == corner_count && memcmp(&glow->shape, shape, sizeof(*shape)) == 0;
 }
 
+static GlowName Effects_GlowName(const PreciseVertex *middle) {
+    GlowName name = {middle->unique, middle->source_address, {middle->source[0], middle->source[1], middle->source[2]}};
+
+    return name;
+}
+
+/* Whether a kept glow can be the one named so: a glow with a name is only ever found by it. */
+static s32 Effects_SameGlowName(const GlowName *kept, const GlowName *name) {
+    if (!kept->known && !name->known) {
+        return TRUE;
+    }
+    return kept->known && name->known && kept->source_address == name->source_address
+        && memcmp(kept->source, name->source, sizeof(kept->source)) == 0;
+}
+
 /*
- * The glow of the frame before of the same shape and as many corners,
+ * The glow of the frame before of the same shape and name and as many corners,
  * whose middle was near enough a glow's middle on the screen now to be the
  * same glow, not found already, and whose corners were nearest; NULL if
  * there is none. A shot's ripple is glows of a shape about one middle, a
  * ring about a disc, so their middles alone can't tell them apart.
  */
-static KeptGlow *Effects_GlowBefore(const GlowShape *shape, s32 middle_x, s32 middle_y, ShadedQuad *quads,
-                                    u32 corner_count) {
+static KeptGlow *Effects_GlowBefore(const GlowShape *shape, const GlowName *name, s32 middle_x, s32 middle_y,
+                                    ShadedQuad *quads, u32 corner_count) {
     u16 frame = gFrameCount - 1;
     KeptGlows *kept = &gKeptGlows[frame % GLOW_FRAMES_KEPT];
     KeptGlow *nearest = NULL;
@@ -364,7 +374,8 @@ static KeptGlow *Effects_GlowBefore(const GlowShape *shape, s32 middle_x, s32 mi
     for (i = 0; i < kept->count; i++) {
         KeptGlow *glow = &kept->glows[i];
 
-        if (!glow->placed || glow->found || !Effects_SameGlowShape(glow, shape, corner_count)) {
+        if (!glow->placed || glow->found || !Effects_SameGlowShape(glow, shape, corner_count)
+            || !Effects_SameGlowName(&glow->name, name)) {
             continue;
         }
         middle_step = (glow->middle_x - middle_x) * (glow->middle_x - middle_x)
@@ -506,14 +517,17 @@ static void Effects_KeepUnplacedGlowCorners(const GlowShape *shape, s32 middle_x
 
 /*
  * Keeps beside each corner of a glow's quads the point it was placed about,
- * its middle, kept as `middle_kept`; and, if the glow is found in the
+ * its middle, whose record is `middle`; and, if the glow is found in the
  * frame before, how its place about the middle changed since, as the glow
  * grew, shrank or turned. The glow is kept for the next frame to find. A
- * glow whose middle has no record, 0, is followed on the screen instead.
+ * glow whose middle has no record, or no room for it, is followed on the
+ * screen instead.
  */
-static void Effects_KeepGlowCorners(const GlowShape *shape, u32 middle_kept, s32 middle_x, s32 middle_y,
+static void Effects_KeepGlowCorners(const GlowShape *shape, const PreciseVertex *middle, s32 middle_x, s32 middle_y,
                                     ShadedQuad *quads, u32 quad_count) {
+    u32 middle_kept = middle != NULL ? ScreenMotion_KeepPoint(middle) : 0;
     u32 corner_count = quad_count * 4;
+    GlowName name;
     const KeptGlow *before;
     KeptGlow *now;
     u32 *word;
@@ -525,8 +539,12 @@ static void Effects_KeepGlowCorners(const GlowShape *shape, u32 middle_kept, s32
         Effects_KeepUnplacedGlowCorners(shape, middle_x, middle_y, quads, corner_count);
         return;
     }
-    before = Effects_GlowBefore(shape, middle_x, middle_y, quads, corner_count);
+    name = Effects_GlowName(middle);
+    before = Effects_GlowBefore(shape, &name, middle_x, middle_y, quads, corner_count);
     now = Effects_KeepGlow(shape, corner_count, middle_x, middle_y, TRUE);
+    if (now != NULL) {
+        now->name = name;
+    }
     for (i = 0; i < corner_count; i++) {
         word = Effects_GlowCorner(quads, i);
         across = Effects_X(*word) - middle_x;
@@ -606,8 +624,7 @@ static void Effects_FollowGlow(const ListedEntry *listed) {
     shape.step_shift = step_shift;
     shape.squash = listed->squash;
     shape.outer_larger = Effects_OuterIsLarger(quads, middle_x, middle_y);
-    Effects_KeepGlowCorners(&shape, middle != NULL ? ScreenMotion_KeepPoint(middle) : 0, middle_x, middle_y, quads,
-                            quad_count);
+    Effects_KeepGlowCorners(&shape, middle, middle_x, middle_y, quads, quad_count);
 }
 
 /* What a middle looks like, which the one it is found as in the frame before shares: its kind and its look. */
@@ -648,6 +665,7 @@ static void Effects_TrackMiddles(void) {
 static void Effects_DrawAll(void) {
     u32 i;
 
+    ShiningLaser_NameImpacts();
     Effects_ListEntries();
     Effects_StartKeepingGlows();
     Bridge_CallReplaced(DRAW_EFFECTS);

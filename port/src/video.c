@@ -154,6 +154,12 @@ static Overlay gCaptureNoticeOverlay;
 /* What the window shows: the display as the renderer kept it when the window took it, and where it was. */
 static GpuFrame gShownFrame;
 static GpuDisplay gShownDisplay;
+/*
+ * Whether it was a scene's then. The game can clear its picture before the
+ * window takes the next, as it does when the menu opens: asked later, the
+ * world last shown was drawn squeezed to the TV's shape.
+ */
+static s32 gShownIsScene;
 /* When the last vblank was, in GameClock_Seconds' time. */
 static double gVBlankSeconds;
 
@@ -196,8 +202,7 @@ static GpuFrame Video_FrameToShow(void) {
 
 /* The frame shown is a scene's at a scene's shape, and otherwise at the TV's (see widescreen.h). */
 static void Video_DrawPicture(const GpuFrame *frame, s32 width, s32 height) {
-    s32 is_scene = Widescreen_IsScene(gShownDisplay.x, gShownDisplay.y);
-    PictureArea area = Video_PictureArea(width, height, is_scene ? Video_SceneAspect(width, height) : TV_ASPECT);
+    PictureArea area = Video_PictureArea(width, height, gShownIsScene ? Video_SceneAspect(width, height) : TV_ASPECT);
 
     gGl.Viewport(area.x, area.y, area.width, area.height);
     gGl.UseProgram(gProgram);
@@ -355,6 +360,7 @@ static double Video_HorizontalScale(void) {
 static void Video_ShowDisplay(double seconds) {
     gShownFrame = Gpu_KeepDisplay();
     gShownDisplay = gGpuDisplay;
+    gShownIsScene = Widescreen_IsScene(gShownDisplay.x, gShownDisplay.y);
     Interpolation_ShowDisplay(&gShownDisplay, seconds);
 }
 

@@ -252,6 +252,24 @@ typedef struct Frame {
 } Frame;
 
 /*
+ * What was last copied from a frame being drawn (Interpolation_NoteModelCopied):
+ * from which, 0 for none, after how many of its operations, and from where
+ * to where in video memory.
+ */
+typedef struct ModelCopy {
+    u32 frame_number;
+    u32 operations;
+    s32 from_x;
+    s32 from_y;
+    s32 x;
+    s32 y;
+    s32 width;
+    s32 height;
+} ModelCopy;
+
+static ModelCopy gModelCopy;
+
+/*
  * A fraction of the way from the frame before to the frame shown, and
  * where the exact camera is then and in the frame shown, if there is one
  * in both frames to move between.
@@ -588,16 +606,46 @@ static Operation *Interpolation_Add(OperationKind kind, s32 x, s32 y, s32 width,
     return operation;
 }
 
-/* A primitive draws into its drawing area. */
-static Operation *Interpolation_AddPrimitive(OperationKind kind, const GpuStyle *style) {
-    Operation *operation = Interpolation_Add(kind, style->area_left, style->area_top,
-                                             style->area_right - style->area_left + 1,
-                                             style->area_bottom - style->area_top + 1);
+/* Keeps a primitive that draws inside `drawn`. */
+static Operation *Interpolation_AddDrawnIn(OperationKind kind, const GpuStyle *style, GpuBounds drawn) {
+    Operation *operation = Interpolation_Add(kind, drawn.left, drawn.top, drawn.right - drawn.left + 1,
+                                             drawn.bottom - drawn.top + 1);
 
     if (operation != NULL) {
         operation->style = *style;
     }
     return operation;
+}
+
+static GpuBounds Interpolation_DrawingArea(const GpuStyle *style) {
+    GpuBounds area = {style->area_left, style->area_top, style->area_right, style->area_bottom};
+
+    return area;
+}
+
+/* A primitive draws into its drawing area. */
+static Operation *Interpolation_AddPrimitive(OperationKind kind, const GpuStyle *style) {
+    return Interpolation_AddDrawnIn(kind, style, Interpolation_DrawingArea(style));
+}
+
+/*
+ * Where a rectangle draws: in its drawing area, or, where that is wider
+ * than any display buffer, in the part of it the rectangle covers. The
+ * description at the bottom of Roll's development screen is letters well
+ * inside the frame, with a drawing area that runs from its box to video
+ * memory's right edge.
+ */
+static GpuBounds Interpolation_RectangleDrawnIn(const GpuVertex *corner, s32 width, s32 height, const GpuStyle *style) {
+    GpuBounds area = Interpolation_DrawingArea(style);
+
+    if (area.right - area.left < (s32)gGpuDisplay.width) {
+        return area;
+    }
+    area.left = MAX(area.left, corner->x);
+    area.top = MAX(area.top, corner->y);
+    area.right = MIN(area.right, corner->x + width - 1);
+    area.bottom = MIN(area.bottom, corner->y + height - 1);
+    return area;
 }
 
 /* A vertex's texel along u, axis 0, or v, axis 1. */
@@ -773,10 +821,82 @@ void Interpolation_KeepTriangle(const GpuVertex *v0, const GpuVertex *v1, const 
     Interpolation_KeepTexelArea(operation, Interpolation_TriangleTexels(operation));
 }
 
+void Interpolation_NoteModelCopied(s32 from_x, s32 from_y, s32 width, s32 height, s32 x, s32 y) {
+    const Frame *frame = Interpolation_Recording(from_x, from_y, width, height);
+
+    gModelCopy.frame_number = 0;
+    if (frame == NULL) {
+        return;
+    }
+    gModelCopy.frame_number = frame->number;
+    gModelCopy.operations = frame->count;
+    gModelCopy.from_x = from_x;
+    gModelCopy.from_y = from_y;
+    gModelCopy.x = x;
+    gModelCopy.y = y;
+    gModelCopy.width = width;
+    gModelCopy.height = height;
+}
+
+/* The frame being drawn, if a rectangle drawn in it shows all of what was last copied from it, or NULL. */
+static Frame *Interpolation_FrameOfCopy(const GpuVertex *corner, s32 width, s32 height, const GpuStyle *style) {
+    Frame *frame = Interpolation_Recording(corner->x, corner->y, width, height);
+
+    if (frame == NULL || frame->number != gModelCopy.frame_number || !style->textured
+        || style->texture_depth != DEPTH_15_BIT || (s32)style->page_x + corner->u != gModelCopy.x
+        || (s32)style->page_y + corner->v != gModelCopy.y || width != gModelCopy.width
+        || height != gModelCopy.height) {
+        return NULL;
+    }
+    return frame;
+}
+
+/*
+ * Keeps what was copied from a frame where a rectangle shows the copy: the
+ * triangles drawn before it was made, moved there and drawn inside it, in
+ * front of the world and the box it is in.
+ */
+static void Interpolation_KeepModel(Frame *frame, const GpuVertex *corner) {
+    GpuBounds shown = {corner->x, corner->y, corner->x + gModelCopy.width - 1, corner->y + gModelCopy.height - 1};
+    s32 across = corner->x - gModelCopy.from_x;
+    s32 down = corner->y - gModelCopy.from_y;
+    u32 i;
+    u32 vertex;
+
+    for (i = 0; i < gModelCopy.operations && frame->count < OPERATIONS_MOST; i++) {
+        Operation *moved;
+
+        if (frame->operations[i].kind != OPERATION_TRIANGLE) {
+            continue;
+        }
+        moved = &frame->operations[frame->count++];
+        *moved = frame->operations[i];
+        for (vertex = 0; vertex < 3; vertex++) {
+            moved->vertices[vertex].x += across;
+            moved->vertices[vertex].y += down;
+            moved->vertices[vertex].precise_x += across;
+            moved->vertices[vertex].precise_y += down;
+        }
+        moved->style.area_left = shown.left;
+        moved->style.area_top = shown.top;
+        moved->style.area_right = shown.right;
+        moved->style.area_bottom = shown.bottom;
+        moved->style.area_before = shown;
+        moved->style.in_front = TRUE;
+    }
+}
+
 void Interpolation_KeepRectangle(const GpuVertex *corner, s32 width, s32 height, const GpuStyle *style,
                                  const u32 *color_before, const CornerMotion *motion) {
-    Operation *operation = Interpolation_AddPrimitive(OPERATION_RECTANGLE, style);
+    Frame *copied = Interpolation_FrameOfCopy(corner, width, height, style);
+    Operation *operation;
 
+    if (copied != NULL) {
+        Interpolation_KeepModel(copied, corner);
+        return;
+    }
+    operation = Interpolation_AddDrawnIn(OPERATION_RECTANGLE, style,
+                                         Interpolation_RectangleDrawnIn(corner, width, height, style));
     if (operation == NULL) {
         return;
     }
@@ -1880,8 +2000,8 @@ static u32 Interpolation_KeptSet(const Frame *frame) {
  * at a pixel won it, and the frame before's, drawn by depth alone, showed
  * pieces of the ground that the game's order covers: a speckle on the
  * cliffs of Calbania's plains. This far back, the frame shown's is always
- * the nearer. A guess, as much as the ground's own pieces are allowed
- * (the OpenGL renderer's GROUND_TIE).
+ * the nearer. A guess, more than the ground's own pieces are allowed (the
+ * OpenGL renderer's GROUND_TIE).
  */
 #define BEFORE_FARTHER (1.0f / 256)
 

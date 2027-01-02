@@ -517,6 +517,12 @@ static const ScreenPoint *Gte_DrawnPoint(u32 index) {
  * Rounded away from zero, so that it keeps its sign, and kept to what MAC0
  * holds: a corner beyond the GTE's limits can be far off the screen. FALSE
  * if a corner has no position kept.
+ *
+ * It is worked out from the other corners' distances to the first, so that
+ * a triangle with two corners in the same place has no area at all, as on
+ * the PS1. The ground's three-cornered pieces are quads with a corner
+ * twice, and the game draws one if its second half, which has no area,
+ * faces away: one whose area was off zero by rounding showed from behind.
  */
 static s32 Gte_DrawnArea(s64 *area) {
     const ScreenPoint *corners[3];
@@ -533,9 +539,8 @@ static s32 Gte_DrawnArea(s64 *area) {
             behind_camera++;
         }
     }
-    exact_area = (double)corners[0]->x * corners[1]->y + (double)corners[1]->x * corners[2]->y
-               + (double)corners[2]->x * corners[0]->y - (double)corners[0]->x * corners[2]->y
-               - (double)corners[1]->x * corners[0]->y - (double)corners[2]->x * corners[1]->y;
+    exact_area = ((double)corners[1]->x - corners[0]->x) * ((double)corners[2]->y - corners[0]->y)
+               - ((double)corners[2]->x - corners[0]->x) * ((double)corners[1]->y - corners[0]->y);
     if (behind_camera % 2 == 1) {
         exact_area = -exact_area;
     }

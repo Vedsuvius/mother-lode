@@ -130,6 +130,15 @@ typedef enum TransferKind {
 void Interpolation_NoteTransfer(TransferKind kind, s32 x, s32 y, s32 width, s32 height);
 
 /*
+ * A rectangle of the frame being drawn was copied from (from_x, from_y) to
+ * (x, y), after Interpolation_NoteTransfer: where a rectangle then shows
+ * all of the copy, frames between the game's draw what the copy is of
+ * there instead, so that it moves in them. Roll's development screen shows
+ * the turning weapon so.
+ */
+void Interpolation_NoteModelCopied(s32 from_x, s32 from_y, s32 width, s32 height, s32 x, s32 y);
+
+/*
  * A primitive kept of a frame that draws the picture the frame before left
  * again over itself (screen_motion.h): the frame is shown between the
  * game's dissolving from that picture into its own, rather than drawn again.
