@@ -92,7 +92,7 @@ The game has been played start to finish on this port, though not yet with 100% 
 - Some effects may still jitter at high FPS
 - Shadows create a hole in terrain in some situations (the experimental Hidden shadows setting avoids it)
 - Some models may distort at high FPS
-- Cutscenes may have visual issues at high FPS, widescreen, etc. Game issues are being tackled before cutscenes.
+- Cutscenes may have visual issues at high FPS, widescreen, etc. Cutscenes are being fully checked by 0.5.0.
 
 ## Reporting a problem
 
